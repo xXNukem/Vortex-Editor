@@ -20,6 +20,42 @@
     std::exit(1); \
 } } while (false)
 
+static void checkPoint(Viewport2D::Point actual, Viewport2D::Point expected) {
+    CHECK(std::abs(actual.x - expected.x) < 1e-8);
+    CHECK(std::abs(actual.y - expected.y) < 1e-8);
+}
+
+static void checkCamera() {
+    Viewport2D view;
+    view.setCanvas({400, 300}, 1);
+    checkPoint(view.worldToScreen({-23.5, -12}), {376.5, 312});
+    view.center = {-1.0e10, 2.0e10};
+    const Viewport2D::Point far{-1.0e10 + 0.125, 2.0e10 - 0.25};
+    checkPoint(view.screenToWorld(view.worldToScreen(far)), far);
+    checkPoint(view.worldToScreen(far), {400.125, 300.25});
+
+    view.center = {-50, 25};
+    const Viewport2D::Point cursor{233.25, 490.5};
+    const auto anchor = view.screenToWorld(cursor);
+    for (int i = 0; i < 1000; ++i) {
+        view.zoomAt(cursor, 1.25);
+        checkPoint(view.worldToScreen(anchor), cursor);
+        view.zoomAt(cursor, -1.25);
+    }
+    checkPoint(view.center, {-50, 25});
+    view.zoomAt(cursor, 1e6);
+    CHECK(view.zoom() == 256);
+    checkPoint(view.screenToWorld(cursor), anchor);
+    view.zoomAt(cursor, -1e6);
+    CHECK(view.zoom() == 1.0 / 64);
+    checkPoint(view.screenToWorld(cursor), anchor);
+    for (int i = 0; i < 84; ++i) {
+        const double spacing = view.gridStep() * view.zoom();
+        CHECK(spacing >= 20 && spacing < 40);
+        view.zoomAt(cursor, 1);
+    }
+}
+
 static void checkLayout() {
     auto* left = ImGui::FindWindowByName("Resources");
     auto* center = ImGui::FindWindowByName("Viewport");
@@ -31,6 +67,7 @@ static void checkLayout() {
 }
 
 int main(int, char**) {
+    checkCamera();
     CHECK(uiScale(1, 1, 0) == 1);
     CHECK(uiScale(2, 2, 0) == 1);
     CHECK(uiScale(1.5f, 1, 0) == 1.5f);
@@ -61,17 +98,74 @@ int main(int, char**) {
     frame();
     checkLayout();
 
+    auto& view = workspace.view;
+    auto& input = ImGui::GetIO();
+    const auto midpoint = view.worldToScreen(view.center);
+    const Viewport2D::Point cursor{std::floor(midpoint.x) - 80, std::floor(midpoint.y) + 32};
+    input.AddMousePosEvent(cursor.x, cursor.y);
+    frame();
+    const auto anchor = view.screenToWorld(cursor);
+    input.AddMouseWheelEvent(0, 6);
+    frame();
+    CHECK(view.zoom() == 2);
+    checkPoint(view.worldToScreen(anchor), cursor);
+    input.AddMouseButtonEvent(ImGuiMouseButton_Middle, true);
+    frame();
+    input.AddMousePosEvent(cursor.x + 42, cursor.y - 20);
+    frame();
+    checkPoint(view.worldToScreen(anchor), {cursor.x + 42, cursor.y - 20});
+    const auto panned = view.center;
+    input.AddMousePosEvent(50, 180); // Resources
+    frame();
+    input.AddMouseButtonEvent(ImGuiMouseButton_Middle, false);
+    frame();
+    input.AddMouseWheelEvent(0, -6);
+    frame();
+    checkPoint(view.center, panned);
+    CHECK(view.zoom() == 2);
+
+    // Resize the docked area, then verify that UI scaling keeps the camera intact.
+    CHECK(SDL_SetWindowSize(window, 1080, 680));
+    CHECK(SDL_SyncWindow(window));
+    frame();
+    frame();
+    const auto resized = view.worldToScreen(view.center);
+    CHECK(resized.x != midpoint.x && resized.y != midpoint.y);
+    checkPoint(view.center, panned);
+    CHECK(view.zoom() == 2);
+    CHECK(SDL_SetWindowSize(window, 960, 600));
+    CHECK(SDL_SyncWindow(window));
+    frame();
+    frame();
     const auto original = ImGui::GetStyle();
     auto* font = ImGui::GetIO().Fonts->Fonts[0];
     for (int zoom : {150, 200, 125, 0, 150, 0}) {
         workspace.zoomPercent = zoom;
         frame();
+        checkPoint(view.center, panned);
+        CHECK(view.zoom() == 2);
+        const auto middle = view.worldToScreen(view.center);
+        const auto unit = view.worldToScreen({view.center.x + 1, view.center.y});
+        CHECK(std::abs(unit.x - middle.x - 2 * ImGui::GetStyle().FontScaleMain) < 1e-6);
     }
     const auto& style = ImGui::GetStyle();
     CHECK(style.FontScaleMain == original.FontScaleMain);
     CHECK(style.FramePadding.x == original.FramePadding.x);
     CHECK(style.DockingSeparatorSize == original.DockingSeparatorSize);
     CHECK(ImGui::GetIO().Fonts->Fonts[0] == font);
+
+    const auto corner = ImGui::FindWindowByName("Viewport")->InnerRect.Max;
+    input.AddMousePosEvent(corner.x - 32 * style.FontScaleMain, corner.y - 16 * style.FontScaleMain);
+    frame();
+    input.AddMouseWheelEvent(0, 3);
+    frame();
+    CHECK(view.zoom() == 2); // Status bar does not own zoom.
+    input.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    frame();
+    input.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    frame();
+    checkPoint(view.center, {0, 0});
+    CHECK(view.zoom() == 2);
 
     int w, h, pw, ph;
     CHECK(SDL_GetWindowSize(window, &w, &h));
@@ -98,6 +192,12 @@ int main(int, char**) {
     Uint8 r, g, b, a;
     CHECK(SDL_ReadSurfacePixel(pixels, (w - 24) * pw / w, (h - 24) * ph / h, &r, &g, &b, &a));
     CHECK(r == 255 && g == 0 && b == 0);
+    // Sample the axes away from their intersection, in framebuffer pixels.
+    const auto origin = view.worldToScreen({0, 0});
+    CHECK(SDL_ReadSurfacePixel(pixels, int((origin.x - 48) * pw / w), int(origin.y * ph / h), &r, &g, &b, &a));
+    CHECK(r > g && r > b);
+    CHECK(SDL_ReadSurfacePixel(pixels, int(origin.x * pw / w), int((origin.y + 48) * ph / h), &r, &g, &b, &a));
+    CHECK(g > r && g > b);
     SDL_DestroySurface(pixels);
     CHECK(SDL_RenderPresent(renderer));
     std::printf("SDL %d (%s), ImGui %s, window %dx%d, pixels %dx%d\n",
@@ -116,6 +216,7 @@ int main(int, char**) {
 
     workspace = {};
     CHECK(initUI(window, renderer, workspace, ini));
+    CHECK(workspace.view.zoom() == 1);
     frame();
     frame();
     CHECK(!workspace.resources && !ImGui::FindWindowByName("Resources"));

@@ -90,7 +90,7 @@ The aim is to provide a practical, native environment for both:
 
 ## Status
 
-The desktop workspace runs independently of Vortex Engine. Resources and Inspector show empty states. Viewport is reserved for future engine integration.
+The desktop workspace runs independently of Vortex Engine. Resources and Inspector show empty states. Viewport provides a navigable 2D grid.
 
 ## Build and run
 
@@ -118,6 +118,14 @@ ctest --test-dir build -C Debug --output-on-failure
 `src/main.cpp` owns the application lifetime and event loop. `src/ui.cpp` connects SDL3, SDL_Renderer and Dear ImGui. `src/appearance.cpp` defines the theme and scale. `src/workspace.cpp` owns the menus, panels, docking and settings.
 
 Drag tabs to move or dock panels and drag dividers to resize them. **View** toggles panels. **View → Restore Default Layout** reopens all three panels with Resources on the left, Viewport in the center and Inspector on the right. It preserves the scale setting.
+
+### 2D viewport
+
+Scroll over the canvas to zoom around the pointer. Drag with the middle mouse button to pan. **Center** returns to the origin at the current zoom. The bottom bar shows world coordinates, the minor grid interval in world units and the camera zoom. Every fourth line is a major division.
+
+`src/viewport.cpp` uses double precision with X increasing rightward and Y upward. At 100% camera zoom and 100% UI scale, one world unit spans one logical screen unit. The camera keeps its center and zoom through resizing, docking and UI scale changes. Camera state lasts for the session.
+
+### Interface scale and settings
 
 **View → UI Scale → Auto** is the default. Each frame, the editor divides SDL's window display scale by its pixel density to get the scale in window coordinates. Manual percentages (90–200%) multiply that value. On a scale change, the editor reapplies the base style and adjusts the embedded vector font. ImGui handles glyph density through its dynamic atlas. Mouse coordinates stay in window units and SDL_Renderer applies the framebuffer scale once.
 

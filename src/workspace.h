@@ -1,11 +1,14 @@
 #pragma once
 
+#include "viewport.h"
+
 struct Workspace {
     int zoomPercent = 0; // Auto
     bool resources = true;
     bool viewport = true;
     bool inspector = true;
     bool resetLayout = true;
+    Viewport2D view;
 };
 
 void loadWorkspace(Workspace& workspace);

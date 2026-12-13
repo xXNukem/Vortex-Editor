@@ -20,6 +20,8 @@ int run(SDL_Window* window, SDL_Renderer* renderer) {
     if (!initUI(window, renderer, workspace, iniPath.empty() ? nullptr : iniPath.c_str()))
         return 1;
 
+    if (!SDL_SetRenderVSync(renderer, 1))
+        SDL_Log("VSync unavailable: %s", SDL_GetError());
     while (pollEvents(window)) {
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
             SDL_Delay(50);
@@ -31,7 +33,6 @@ int run(SDL_Window* window, SDL_Renderer* renderer) {
         renderFrame(renderer);
         SDL_RenderPresent(renderer);
         if (!running) break;
-        SDL_Delay(16);
     }
 
     shutdownUI();

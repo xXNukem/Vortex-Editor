@@ -68,7 +68,7 @@ bool menuBar(Workspace& workspace) {
 
 void panel(const char* name, bool& open, const char* message) {
     if (!open) return;
-    if (ImGui::Begin(name, &open) && message) {
+    if (ImGui::Begin(name, &open)) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::TextWrapped("%s", message);
         ImGui::PopStyleColor();
@@ -144,9 +144,16 @@ bool drawWorkspace(Workspace& workspace) {
     ImGui::DockSpaceOverViewport(dockspace);
 
     panel("Resources", workspace.resources, "No project loaded");
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_DockingEmptyBg));
-    panel("Viewport", workspace.viewport, nullptr);
-    ImGui::PopStyleColor();
+    if (workspace.viewport) {
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_DockingEmptyBg));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        if (ImGui::Begin("Viewport", &workspace.viewport,
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+            drawViewport(workspace.view);
+        ImGui::End();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
     panel("Inspector", workspace.inspector, "Nothing selected");
     if (previous.zoomPercent != workspace.zoomPercent || previous.resources != workspace.resources ||
         previous.viewport != workspace.viewport || previous.inspector != workspace.inspector)
