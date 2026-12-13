@@ -1,6 +1,7 @@
 #include "walls.h"
 
 #include <cmath>
+#include <utility>
 
 double Wall::length() const {
     return std::hypot(b.x - a.x, b.y - a.y);
@@ -11,17 +12,30 @@ bool Wall::valid() const {
     return size > 0 && std::isfinite(size);
 }
 
+bool Wall::operator==(const Wall& other) const {
+    return id == other.id && material == other.material && a.x == other.a.x &&
+           a.y == other.a.y && b.x == other.b.x && b.y == other.b.y;
+}
+
+void WallEditor::reset(LevelDocument document) {
+    *this = WallEditor{};
+    document_ = std::move(document);
+    if (!walls().empty()) next_ = walls().rbegin()->first + 1;
+}
+
 const Wall* WallEditor::selected() const {
-    const auto it = walls_.find(selection_);
-    return it == walls_.end() ? nullptr : &it->second;
+    const auto it = walls().find(selection_);
+    return it == walls().end() ? nullptr : &it->second;
 }
 
 void WallEditor::select(WallId id) {
     commit();
-    selection_ = walls_.count(id) ? id : 0;
+    selection_ = walls().count(id) ? id : 0;
 }
 
 bool WallEditor::create(Point2D a, Point2D b) {
+    // A file can contain UINT64_MAX. Wrap to the next free nonzero ID.
+    while (next_ == 0 || walls().count(next_)) ++next_;
     Wall wall{next_, a, b};
     if (!wall.valid()) return false;
     commit();
@@ -30,14 +44,13 @@ bool WallEditor::create(Point2D a, Point2D b) {
     return true;
 }
 
-bool WallEditor::preview(Point2D a, Point2D b) {
+bool WallEditor::preview(Point2D a, Point2D b, std::optional<std::uint16_t> material) {
     const auto* wall = selected();
     if (!wall) return false;
-    Wall candidate{wall->id, a, b, wall->material};
+    Wall candidate{wall->id, a, b, material.value_or(wall->material)};
     draft_.reset();
     if (!candidate.valid()) return false;
-    if (a.x != wall->a.x || a.y != wall->a.y || b.x != wall->b.x || b.y != wall->b.y)
-        draft_ = candidate;
+    if (!(candidate == *wall)) draft_ = candidate;
     return true;
 }
 
@@ -52,11 +65,15 @@ void WallEditor::eraseSelected() {
 void WallEditor::apply(const Change& change, bool forward) {
     draft_.reset();
     const auto& value = forward ? change.after : change.before;
+    const auto& prior = forward ? change.before : change.after;
+    const WallId id = value ? value->id : prior->id;
+    auto original = originals_.try_emplace(id, prior).first;
+    if (original->second == value) originals_.erase(original);
     if (value) {
-        selection_ = value->id;
-        walls_.insert_or_assign(selection_, *value);
+        selection_ = id;
+        document_.walls.insert_or_assign(id, *value);
     } else {
-        walls_.erase((forward ? change.before : change.after)->id);
+        document_.walls.erase(id);
         selection_ = 0;
     }
 }

@@ -43,7 +43,33 @@ void scaleMenu(int& zoom) {
     ImGui::EndMenu();
 }
 
-void editMenu(WallTools& tools) {
+bool shortcutsEnabled() {
+    return !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+}
+
+FileAction fileMenu() {
+    const bool mac = ImGui::GetIO().ConfigMacOSXBehaviors;
+    FileAction action = FileAction::None;
+    if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("New", mac ? "Cmd+N" : "Ctrl+N")) action = FileAction::New;
+        if (ImGui::MenuItem("Open...", mac ? "Cmd+O" : "Ctrl+O")) action = FileAction::Open;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Save", mac ? "Cmd+S" : "Ctrl+S")) action = FileAction::Save;
+        if (ImGui::MenuItem("Save As...", mac ? "Cmd+Shift+S" : "Ctrl+Shift+S")) action = FileAction::SaveAs;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Exit")) action = FileAction::Exit;
+        ImGui::EndMenu();
+    }
+    if (shortcutsEnabled() && !ImGui::IsAnyItemActive()) {
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_N)) action = FileAction::New;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O)) action = FileAction::Open;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) action = FileAction::Save;
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S)) action = FileAction::SaveAs;
+    }
+    return action;
+}
+
+void editMenu(WallTools& tools, bool idle) {
     auto& editor = tools.editor;
     const auto& io = ImGui::GetIO();
     const bool mac = io.ConfigMacOSXBehaviors;
@@ -55,7 +81,7 @@ void editMenu(WallTools& tools) {
         erase = ImGui::MenuItem("Delete Wall", "Delete", false, editor.selected() != nullptr);
         ImGui::EndMenu();
     }
-    if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+    if (idle && shortcutsEnabled()) {
         if (tools.drag != WallTools::Part::None && ImGui::IsKeyPressed(ImGuiKey_Escape))
             tools.cancel();
         if (!ImGui::IsAnyItemActive()) {
@@ -75,9 +101,15 @@ void editMenu(WallTools& tools) {
     else if (erase) editor.eraseSelected();
 }
 
+void finishField(WallEditor& editor) {
+    if (!ImGui::IsItemDeactivated()) return;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) editor.cancel();
+    else editor.commit();
+}
+
 void wallInspector(WallEditor& editor) {
     const auto* wall = editor.current();
-    ImGui::PushID(static_cast<int>(wall->id));
+    ImGui::PushID(std::to_string(wall->id).c_str());
     ImGui::Text("Wall #%llu", static_cast<unsigned long long>(wall->id));
     ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
     for (int end = 0; end < 2; ++end) {
@@ -88,33 +120,40 @@ void wallInspector(WallEditor& editor) {
             auto& point = end == 0 ? next.a : next.b;
             auto& value = axis == 0 ? point.x : point.y;
             ImGui::SetNextItemWidth(-2 * ImGui::GetFontSize());
-            if (ImGui::InputDouble(axis == 0 ? "X" : "Y", &value, 0, 0, "%.15g")) {
+            if (ImGui::InputDouble(axis == 0 ? "X" : "Y", &value, 0, 0, "%.17g")) {
                 if (!editor.preview(next.a, next.b))
                     ImGui::SetTooltip("Use distinct, finite endpoints");
             }
-            if (ImGui::IsItemDeactivated()) {
-                if (ImGui::IsKeyPressed(ImGuiKey_Escape)) editor.cancel();
-                else editor.commit();
-            }
+            finishField(editor);
         }
         ImGui::PopID();
     }
-    ImGui::PopItemFlag();
     wall = editor.current();
     ImGui::Separator();
     ImGui::TextWrapped("Length  %.6g", wall->length());
-    ImGui::TextWrapped("Material ID  %u", static_cast<unsigned>(wall->material));
+    ImGui::TextUnformatted("Material ID");
+    ImGui::SetNextItemWidth(-1);
+    int material = wall->material;
+    if (ImGui::InputInt("##material", &material, 0, 0)) {
+        if (material >= 0 && material <= UINT16_MAX)
+            editor.preview(wall->a, wall->b, static_cast<std::uint16_t>(material));
+        else {
+            editor.cancel();
+            ImGui::SetTooltip("Use an ID from 0 to 65535");
+        }
+    }
+    finishField(editor);
+    ImGui::PopItemFlag();
     ImGui::PopID();
 }
 
-bool menuBar(Workspace& workspace) {
-    bool running = true;
+FileAction menuBar(Workspace& workspace) {
+    FileAction action = FileAction::None;
     if (ImGui::BeginMainMenuBar()) {
-        if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("Exit")) running = false;
-            ImGui::EndMenu();
-        }
-        editMenu(workspace.tools);
+        const bool idle = workspace.files.stage() == FileStage::Idle;
+        ImGui::BeginDisabled(!idle);
+        action = fileMenu();
+        editMenu(workspace.tools, idle);
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Resources", nullptr, &workspace.resources);
             ImGui::MenuItem("Viewport", nullptr, &workspace.viewport);
@@ -126,9 +165,10 @@ bool menuBar(Workspace& workspace) {
         }
         ImGui::BeginMenu("Tools", false);
         ImGui::BeginMenu("Help", false);
+        ImGui::EndDisabled();
         ImGui::EndMainMenuBar();
     }
-    return running;
+    return action;
 }
 
 void panel(const char* name, bool& open, const char* message) {
@@ -207,7 +247,7 @@ bool drawWorkspace(Workspace& workspace) {
         return std::make_tuple(workspace.zoomPercent, workspace.resources, workspace.viewport, workspace.inspector);
     };
     const auto previous = preferences();
-    const bool running = menuBar(workspace);
+    const auto action = menuBar(workspace);
     if (workspace.resetLayout) buildLayout(workspace);
     ImGui::DockSpaceOverViewport(dockspace);
 
@@ -230,5 +270,7 @@ bool drawWorkspace(Workspace& workspace) {
         ImGui::End();
     }
     if (previous != preferences()) ImGui::MarkIniSettingsDirty();
-    return running;
+    workspace.files.request(action, workspace.tools);
+    workspace.files.draw(workspace.window, workspace.tools);
+    return workspace.files.stage() != FileStage::Exit;
 }

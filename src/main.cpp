@@ -22,10 +22,15 @@ int run(SDL_Window* window, SDL_Renderer* renderer) {
 
     if (!SDL_SetRenderVSync(renderer, 1))
         SDL_Log("VSync unavailable: %s", SDL_GetError());
-    while (pollEvents(window)) {
+    while (true) {
+        pollEvents(window, workspace);
+        if (workspace.files.stage() == FileStage::Exit) break;
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
-            SDL_Delay(50);
-            continue;
+            if (workspace.files.stage() == FileStage::Idle) {
+                SDL_Delay(50);
+                continue;
+            }
+            SDL_RestoreWindow(window);
         }
 
         beginFrame(window, workspace);

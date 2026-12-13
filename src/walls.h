@@ -15,18 +15,28 @@ struct Wall {
 
     double length() const;
     bool valid() const;
+    bool operator==(const Wall& other) const;
+};
+
+struct LevelDocument {
+    static constexpr unsigned version = 1;
+    std::map<WallId, Wall> walls;
 };
 
 // Only committed walls are stored in the map. A drag or input field previews
 // one replacement until release/validation, regardless of the number of frames.
 class WallEditor {
 public:
-    const std::map<WallId, Wall>& walls() const { return walls_; }
+    const LevelDocument& document() const { return document_; }
+    const auto& walls() const { return document_.walls; }
+    void reset(LevelDocument document = {});
+    void markSaved() { originals_.clear(); }
+    bool dirty() const { return !originals_.empty(); }
     const Wall* selected() const;
     const Wall* current() const { return draft_ ? &*draft_ : selected(); }
     void select(WallId id);
     bool create(Point2D a, Point2D b);
-    bool preview(Point2D a, Point2D b);
+    bool preview(Point2D a, Point2D b, std::optional<std::uint16_t> material = {});
     void cancel() { draft_.reset(); }
     void commit();
     void eraseSelected();
@@ -41,7 +51,9 @@ private:
     void record(Change change);
     void apply(const Change& change, bool forward);
 
-    std::map<WallId, Wall> walls_;
+    LevelDocument document_;
+    // Saved values only for IDs that differ, independent of history eviction.
+    std::map<WallId, std::optional<Wall>> originals_;
     WallId next_ = 1, selection_ = 0;
     std::optional<Wall> draft_;
     std::deque<Change> history_;

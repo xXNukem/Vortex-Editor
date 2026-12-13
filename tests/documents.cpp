@@ -1,0 +1,228 @@
+#include "document.h"
+#include "document_ui.h"
+#include "viewport.h"
+
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+namespace fs = std::filesystem;
+
+#define CHECK(test) do { if (!(test)) throw std::runtime_error( \
+    "Line " + std::to_string(__LINE__) + " failed: " #test); } while (false)
+
+namespace {
+struct TempDirectory {
+    fs::path path = fs::temp_directory_path() / ("vortex-" + std::to_string(std::random_device{}()));
+    TempDirectory() { CHECK(fs::create_directory(path)); }
+    ~TempDirectory() { std::error_code ec; fs::remove_all(path, ec); }
+};
+
+template<typename Operation>
+void rejects(Operation operation) {
+    try { operation(); }
+    catch (const std::exception& e) { CHECK(*e.what()); return; }
+    throw std::runtime_error("Expected failure");
+}
+
+void checkFormat(const fs::path& dir) {
+    const auto path = dir / fs::u8path(u8"precisi\u00f3n.velevel");
+    rejects([&] { readDocument(path); });
+    writeDocument(path, {});
+    CHECK(readDocument(path).walls.empty());
+
+    LevelDocument level;
+    for (WallId id : {WallId{1}, WallId{9007199254740993ULL}, WallId{UINT64_MAX}}) {
+        level.walls[id] = {id, {-0.12345678901234567, std::nextafter(1., 2.)},
+                          {std::numeric_limits<double>::denorm_min(), -1234567890.1234567}, UINT16_MAX};
+    }
+    writeDocument(path, level);
+    auto loaded = readDocument(path);
+    CHECK(loaded.walls == level.walls);
+    WallEditor editor;
+    editor.reset(loaded);
+    CHECK(editor.create({0, 0}, {1, 1}) && editor.selected()->id == 2);
+    loaded.walls.at(1).a.x = INFINITY;
+    rejects([&] { writeDocument(path, loaded); });
+    CHECK(readDocument(path).walls == level.walls);
+
+    // Force replacement to fail after writing the temporary file.
+    const auto target = dir / "occupied.velevel";
+    CHECK(fs::create_directory(target));
+    writeDocument(target / "original", level);
+    rejects([&] { writeDocument(target, {}); });
+    CHECK(readDocument(target / "original").walls == level.walls);
+    for (const auto& entry : fs::directory_iterator(dir)) CHECK(entry.path().extension() != ".tmp");
+
+    const std::string prefix = R"({"format":"Vortex Editor Level","version":1,"walls":[)";
+    const std::string wall = R"({"id":"9","a":[-1,2],"b":[0,0],"material":3})";
+    auto invalid = [&](const std::string& data) {
+        std::ofstream(path, std::ios::binary) << data;
+        rejects([&] { readDocument(path); });
+    };
+    invalid("");
+    invalid("{bad json}");
+    invalid("{}");
+    invalid(prefix + wall);
+    invalid(prefix + wall + "," + wall + "]}");
+    invalid(prefix + "]}" + std::string(1, '\0') + "extra");
+    invalid(R"({"format":"Vortex Editor Level","version":2,"walls":[]})");
+    invalid(R"({"format":"Vortex Editor Level","version":2,"version":1,"walls":[]})");
+    invalid(R"({"format":"Vortex Editor Level","version":1,"walls":{}})");
+    invalid(R"({"format":"other","version":1,"walls":[]})");
+    for (const auto* id : {"0", "1.5", "9007199254740993", "\"\"", "\"0\"", "\"09\"",
+                           "\"-1\"", "\"9a\"", "\"18446744073709551616\""})
+        invalid(prefix + R"({"id":)" + id + R"(,"a":[1,2],"b":[0,0],"material":3}]})");
+    for (const auto* a : {"[]", "[1]", "[0,0]", "[null,0]", "[true,1]", "[\"2\",3]",
+                          "[1e500,0]", "[NaN,0]", "[-Infinity,1]"})
+        invalid(prefix + R"({"id":"9","a":)" + a + R"(,"b":[0,0],"material":3}]})");
+    for (const auto* material : {"-1", "65536", "1.5", "null", "\"1\""})
+        invalid(prefix + R"({"id":"9","a":[1,2],"b":[0,0],"material":)" + material + "}]}");
+    invalid(prefix + R"({"id":"9","a":[1,2],"b":[0,0]}]})");
+}
+
+void checkHistory() {
+    WallEditor editor;
+    CHECK(!editor.dirty() && editor.walls().empty());
+    CHECK(editor.create({1, 2}, {3, 4}) && editor.dirty());
+    editor.eraseSelected();
+    CHECK(!editor.dirty());
+    editor.undo();
+    editor.markSaved();
+    const auto wall = *editor.selected();
+    editor.select(0);
+    editor.select(wall.id);
+    CHECK(!editor.dirty() && editor.canUndo() && editor.canRedo());
+    editor.redo();
+    CHECK(editor.dirty());
+    editor.undo();
+    CHECK(!editor.dirty());
+    CHECK(editor.preview(wall.a, wall.b, 42));
+    editor.commit();
+    CHECK(editor.dirty() && !editor.canRedo());
+    editor.undo();
+    CHECK(!editor.dirty());
+    editor.redo();
+    CHECK(editor.dirty());
+    editor.markSaved();
+    editor.undo();
+    CHECK(editor.dirty());
+    editor.redo();
+    CHECK(!editor.dirty());
+    for (int i = 0; i < 140; ++i) {
+        CHECK(editor.preview({-double(i), 2}, wall.b));
+        editor.commit();
+        CHECK(editor.dirty());
+    }
+    CHECK(editor.preview(wall.a, wall.b));
+    editor.commit();
+    CHECK(!editor.dirty() && editor.selected()->material == 42);
+    editor.undo();
+    CHECK(editor.dirty());
+    CHECK(editor.preview(wall.a, wall.b));
+    editor.commit();
+    CHECK(!editor.dirty() && !editor.canRedo());
+}
+
+void checkWorkflow(const fs::path& dir) {
+    WallTools tools;
+    auto& editor = tools.editor;
+    DocumentUI files;
+    const auto path = dir / "first.velevel";
+    const auto copy = dir / "copy.velevel";
+    const auto missing = dir / "missing" / "level.velevel";
+    CHECK(editor.create({-4, 10}, {12, 1}));
+    const auto original = *editor.selected();
+    for (auto action : {FileAction::New, FileAction::Open, FileAction::Exit}) {
+        files.request(action, tools);
+        CHECK(files.stage() == FileStage::Confirm);
+        files.respond(FileChoice::Cancel, tools);
+        CHECK(files.stage() == FileStage::Idle && editor.dirty());
+        files.request(action, tools);
+        files.respond(FileChoice::Save, tools);
+        CHECK(files.stage() == FileStage::SavingAs);
+        files.fileChosen({}, tools);
+        CHECK(files.stage() == FileStage::Idle && editor.dirty());
+        files.request(action, tools);
+        files.respond(FileChoice::Save, tools);
+        files.fileChosen(missing, tools);
+        CHECK(files.stage() == FileStage::Error && files.path().empty() && editor.dirty());
+        files.respond(FileChoice::Cancel, tools);
+        CHECK(*editor.selected() == original && editor.canUndo());
+    }
+    files.request(FileAction::Save, tools);
+    files.fileChosen(dir / "first", tools);
+    CHECK(files.path() == path && !editor.dirty() && editor.canUndo());
+    CHECK(editor.preview(original.a, original.b, 123));
+    files.request(FileAction::SaveAs, tools);
+    files.fileChosen(dir / "first", tools);
+    CHECK(files.stage() == FileStage::Overwrite);
+    files.respond(FileChoice::Cancel, tools);
+    CHECK(editor.dirty() && readDocument(path).walls.at(1) == original);
+    files.request(FileAction::SaveAs, tools);
+    files.fileChosen(copy, tools);
+    CHECK(files.path() == copy && !editor.dirty() && editor.selected()->material == 123);
+    CHECK(readDocument(path).walls.at(1) == original && readDocument(copy).walls == editor.walls());
+    editor.undo();
+    CHECK(editor.dirty());
+    editor.redo();
+    CHECK(!editor.dirty());
+    CHECK(editor.create({1, 2}, {4, 5}));
+    const auto active = *editor.selected();
+    const auto corrupt = dir / "corrupt.velevel";
+    std::ofstream(corrupt) << "{";
+    for (const auto& chosen : {fs::path{}, missing, corrupt}) {
+        files.request(FileAction::Open, tools);
+        files.respond(FileChoice::Discard, tools);
+        CHECK(files.stage() == FileStage::Opening);
+        files.fileChosen(chosen, tools);
+        CHECK(files.stage() == (chosen.empty() ? FileStage::Idle : FileStage::Error));
+        CHECK(files.path() == copy && *editor.selected() == active && editor.dirty() && editor.canUndo());
+        files.respond(FileChoice::Cancel, tools);
+    }
+    files.request(FileAction::Open, tools);
+    files.respond(FileChoice::Save, tools);
+    CHECK(readDocument(copy).walls == editor.walls() && !editor.dirty());
+    tools.first = Point2D{2, 1};
+    files.fileChosen(path, tools);
+    CHECK(!tools.first && files.path() == path && editor.walls().at(1) == original);
+    CHECK(!editor.selected() && !editor.canUndo() && !editor.canRedo() && !editor.dirty());
+    CHECK(editor.create({0, 1}, {1, 2}) && editor.selected()->id == 2);
+    // The active destination becomes unavailable before Save on Exit.
+    const auto backup = dir / "moved.velevel";
+    fs::rename(path, backup);
+    CHECK(fs::create_directory(path));
+    files.request(FileAction::Exit, tools);
+    files.respond(FileChoice::Save, tools);
+    CHECK(files.stage() == FileStage::Error && files.path() == path && editor.dirty());
+    CHECK(editor.walls().size() == 2 && editor.selected()->id == 2 && editor.canUndo());
+    CHECK(readDocument(backup).walls.at(1) == original && fs::is_empty(path));
+    files.respond(FileChoice::Cancel, tools);
+    files.request(FileAction::New, tools);
+    files.respond(FileChoice::Discard, tools);
+    CHECK(files.path().empty() && !editor.dirty() && editor.walls().empty());
+    CHECK(!editor.selected() && !editor.canUndo() && !editor.canRedo());
+
+    CHECK(editor.create({-1, 2}, {3, 4}) && editor.selected()->id == 1);
+    files.request(FileAction::Exit, tools);
+    files.respond(FileChoice::Save, tools);
+    files.fileChosen(dir / "last.velevel", tools);
+    CHECK(files.stage() == FileStage::Exit && readDocument(files.path()).walls == editor.walls());
+}
+} // namespace
+
+int main() {
+    try {
+        TempDirectory directory;
+        checkFormat(directory.path);
+        checkHistory();
+        checkWorkflow(directory.path);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

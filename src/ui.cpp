@@ -25,16 +25,15 @@ bool createEditorWindow(SDL_Window** window, SDL_Renderer** renderer) {
     return SDL_CreateWindowAndRenderer("Vortex Editor", width, height, flags, window, renderer);
 }
 
-bool pollEvents(SDL_Window* window) {
+void pollEvents(SDL_Window* window, Workspace& workspace) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         ImGui_ImplSDL3_ProcessEvent(&event);
         if (event.type == SDL_EVENT_QUIT ||
             (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
              event.window.windowID == SDL_GetWindowID(window)))
-            return false;
+            workspace.files.request(FileAction::Exit, workspace.tools);
     }
-    return true;
 }
 
 bool initUI(SDL_Window* window, SDL_Renderer* renderer, Workspace& workspace, const char* iniPath) {
@@ -50,6 +49,7 @@ bool initUI(SDL_Window* window, SDL_Renderer* renderer, Workspace& workspace, co
         return false;
     }
 
+    workspace.window = window;
     loadWorkspace(workspace);
     io.Fonts->AddFontDefaultVector();
     return true;

@@ -5,7 +5,7 @@ struct SDL_Renderer;
 struct Workspace;
 
 bool createEditorWindow(SDL_Window** window, SDL_Renderer** renderer);
-bool pollEvents(SDL_Window* window);
+void pollEvents(SDL_Window* window, Workspace& workspace);
 
 // The workspace and ini path must remain valid until shutdownUI().
 bool initUI(SDL_Window* window, SDL_Renderer* renderer, Workspace& workspace, const char* iniPath);

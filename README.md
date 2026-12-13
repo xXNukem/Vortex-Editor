@@ -90,11 +90,11 @@ The aim is to provide a practical, native environment for both:
 
 ## Status
 
-The desktop workspace runs independently of Vortex Engine. Viewport supports in-memory wall editing on a navigable 2D grid. Closing the editor discards the walls and edit history.
+The desktop workspace runs independently of Vortex Engine. Edit walls on a navigable 2D grid and save or reopen one Vortex Editor level at a time.
 
 ## Build and run
 
-Use CMake 3.21+, a C++17 compiler, SDL3 with its CMake package and the pinned Dear ImGui docking submodule. On macOS with Homebrew SDL3, run these commands from the repository root.
+Use CMake 3.21+, a C++17 compiler, SDL 3.2+ with its CMake package and the pinned Dear ImGui docking submodule. CMake uses an installed nlohmann_json 3.12 package when available. Otherwise the first configure downloads version 3.12.0 and verifies its SHA-256 digest. On macOS with Homebrew SDL3, run these commands from the repository root.
 
 ```sh
 git submodule update --init
@@ -138,7 +138,38 @@ Scroll over the canvas to zoom around the pointer. Drag with the middle mouse bu
 
 Green marks the selection and blue shows a preview. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. Moving a whole wall snaps the displacement to preserve its shape. Zoom changes the visual grid independently. Inspector accepts exact coordinates even with Snap enabled. Press Enter or leave a field to commit.
 
-`src/walls.h` defines a wall with a stable session ID, two double-precision endpoints and a reserved 16-bit material ID (initially 0). The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
+`src/walls.h` defines a wall with a stable 64-bit ID, two double-precision endpoints and a 16-bit material ID (initially 0). Edit the material number in Inspector. The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
+
+### Level documents
+
+| File menu | macOS / Windows | Behavior |
+| --- | --- | --- |
+| New | Cmd+N / Ctrl+N | Start with an empty, untitled level. |
+| Open | Cmd+O / Ctrl+O | Choose and validate a level before replacing the current one. |
+| Save | Cmd+S / Ctrl+S | Write to the active path or ask for one on first save. |
+| Save As | Cmd+Shift+S / Ctrl+Shift+S | Save a copy and use its path for subsequent saves. |
+
+The window title shows the file name and an asterisk when committed walls differ from the last save or load. Undo, redo and manual edits can return the level to its saved state. Saving preserves selection, history and camera. New and successful Open clear the selection, unfinished operations and history.
+
+Before New, Open, Exit or a window close, **Save** writes pending changes before continuing, **Don't Save** continues without writing, and **Cancel** stays in the editor. Cancelling a file dialog or failing to save stops the pending action. If Open fails, the current level remains available even after **Don't Save**. The editor displays errors in a modal dialog.
+
+#### Vortex Editor Level v1
+
+`.velevel` is an editor-only UTF-8 JSON working format. It imposes no file requirements on Vortex Engine or games. A minimal level with one wall looks like this.
+
+```json
+{
+  "format": "Vortex Editor Level",
+  "version": 1,
+  "walls": [
+    {"id": "9007199254740993", "a": [-32.25, 0], "b": [64, 128], "material": 7}
+  ]
+}
+```
+
+`walls` may be empty. Each ID is a unique positive unsigned 64-bit integer encoded as a decimal string without leading zeros to preserve every bit. Endpoints are world-space [x, y] pairs written with round-trip double precision. Their distance must be finite and positive. Material IDs are integers from 0 to 65535. Version 1 rejects unsupported versions, malformed JSON, missing, duplicate or extra fields, and invalid walls. Lengths, camera, workspace settings and undo history stay outside the file.
+
+`src/document.cpp` validates the complete level in memory. Saving writes and closes an exclusive temporary file in the destination directory before requesting replacement by rename. The editor never deletes the original as a fallback. Replacement depends on the filesystem. There is no power-loss guarantee, autosave or crash recovery. `src/document_ui.cpp` handles asynchronous SDL file dialogs and processes results on the UI thread, including file I/O.
 
 ### Interface scale and settings
 

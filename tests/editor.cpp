@@ -1,4 +1,5 @@
 #include "appearance.h"
+#include "document.h"
 #include "ui.h"
 #include "workspace.h"
 
@@ -201,6 +202,27 @@ static void checkEditing(Workspace& workspace, const std::function<void()>& fram
     checkPoint(editor.selected()->a, {-64, 64});
     history(true);
     checkPoint(editor.selected()->a, {-72.25, 64});
+
+    io.AddMousePosEvent(top.x + 36 * ui, top.y + 294 * ui);
+    frame();
+    button(true);
+    button(false);
+    io.AddInputCharactersUTF8("2345");
+    frame();
+    CHECK(editor.current()->material == 2345);
+    const auto mod = io.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+    io.AddKeyEvent(mod, true);
+    key(ImGuiKey_N);
+    io.AddKeyEvent(mod, false);
+    frame();
+    CHECK(workspace.files.stage() == FileStage::Idle);
+    key(ImGuiKey_Enter);
+    frame();
+    CHECK(editor.selected()->material == 2345);
+    history(false);
+    CHECK(editor.selected()->material == 0);
+    history(true);
+    CHECK(editor.selected()->material == 2345);
     key(ImGuiKey_Backspace);
     CHECK(editor.walls().size() == 1 && !editor.selected());
     history(false);
@@ -258,9 +280,11 @@ int main(int, char**) {
     CHECK(SDL_CreateWindowAndRenderer("Editor tests", 960, 600,
         SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY, &window, &renderer));
 
-    const auto path = std::filesystem::temp_directory_path() /
-                      ("vortex-test-" + std::to_string(SDL_GetTicksNS()) + ".ini");
-    const auto filename = path.u8string();
+    const auto directory = std::filesystem::temp_directory_path() /
+                           ("vortex-test-" + std::to_string(SDL_GetTicksNS()));
+    CHECK(std::filesystem::create_directory(directory));
+    const auto level = directory / "test.velevel";
+    const auto filename = (directory / "workspace.ini").u8string();
     const char* ini = filename.c_str();
     CHECK(SDL_SaveFile(ini, "\n", 1)); // Ignore any legacy working-directory settings.
     Workspace workspace;
@@ -417,13 +441,85 @@ int main(int, char**) {
     frame();
     checkEditing(workspace, frame);
 
+    // Inject only the chosen path. Save again by shortcut, then restart the UI.
+    const auto center = workspace.view.center;
+    const auto zoom = workspace.view.zoom();
+    auto& tools = workspace.tools;
+    auto& files = workspace.files;
+    auto& editor = tools.editor;
+    files.request(FileAction::SaveAs, tools);
+    files.fileChosen(level, tools);
+    CHECK(!editor.dirty() && editor.canUndo());
+    CHECK(editor.create({-0.12345678901234567, 1}, {20, 32}));
+    const auto wall = *editor.selected();
+    CHECK(editor.preview(wall.a, wall.b, 4567));
+    editor.commit();
+    auto& saveKeys = ImGui::GetIO();
+    const auto saveMod = saveKeys.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+    saveKeys.AddKeyEvent(saveMod, true);
+    saveKeys.AddKeyEvent(ImGuiKey_S, true);
+    frame();
+    saveKeys.AddKeyEvent(ImGuiKey_S, false);
+    saveKeys.AddKeyEvent(saveMod, false);
+    frame();
+    CHECK(!editor.dirty() && editor.canUndo() && editor.selected()->material == 4567);
+    CHECK(workspace.view.zoom() == zoom);
+    checkPoint(workspace.view.center, center);
+    const auto saved = editor.walls();
+    CHECK(saved == readDocument(level).walls);
+    shutdownUI();
+    workspace = {};
+    CHECK(initUI(window, renderer, workspace, ini));
+    files.request(FileAction::Open, tools);
+    files.fileChosen(level, tools);
+    frame();
+    frame();
+    CHECK(editor.walls() == saved && !editor.dirty() && !editor.canUndo() && !editor.selected());
+    CHECK(std::string(SDL_GetWindowTitle(window)) == "test.velevel - Vortex Editor");
+    editor.select(wall.id);
+    editor.eraseSelected();
+    editor.undo();
+    CHECK(!editor.dirty() && editor.walls() == saved);
+    editor.redo();
+    CHECK(editor.dirty());
     SDL_Event close{};
     close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
     close.window.windowID = SDL_GetWindowID(window);
     CHECK(SDL_PushEvent(&close));
-    CHECK(!pollEvents(window));
+    pollEvents(window, workspace);
+    CHECK(editor.dirty() && files.stage() == FileStage::Confirm);
+    frame();
+    frame();
+    CHECK(std::string(SDL_GetWindowTitle(window)).find("test.velevel *") != std::string::npos);
+    auto& keys = ImGui::GetIO();
+    auto key = [&](ImGuiKey code) {
+        keys.AddKeyEvent(code, true);
+        frame();
+        keys.AddKeyEvent(code, false);
+        frame();
+    };
+    key(ImGuiKey_Delete);
+    CHECK(editor.walls().size() == 1);
+    key(ImGuiKey_Escape);
+    CHECK(files.stage() == FileStage::Idle && editor.dirty());
+    const auto mod = keys.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+    keys.AddKeyEvent(mod, true);
+    key(ImGuiKey_N);
+    keys.AddKeyEvent(mod, false);
+    frame();
+    CHECK(files.stage() == FileStage::Confirm);
+    key(ImGuiKey_Escape);
+    CHECK(files.stage() == FileStage::Idle && editor.dirty());
+    close.type = SDL_EVENT_QUIT;
+    CHECK(SDL_PushEvent(&close));
+    pollEvents(window, workspace);
+    CHECK(files.stage() == FileStage::Confirm);
+    files.respond(FileChoice::Discard, workspace.tools);
+    CHECK(files.stage() == FileStage::Exit);
     shutdownUI();
     CHECK(SDL_RemovePath(ini));
+    CHECK(std::filesystem::remove(level));
+    CHECK(std::filesystem::remove(directory));
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();

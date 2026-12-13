@@ -62,7 +62,7 @@ Planned engine modules are responsibilities defined by the architecture contract
 4. Existing games must not be forced to adopt the editor's project format.
 5. The editor must support game-specific adapters without introducing game-specific logic into Vortex.
 6. No universal ECS, physics system, scripting runtime, asset format or game loop may be imposed.
-7. Native authoring formats and import/export contracts remain undecided until supported by concrete requirements.
+7. The [.velevel working format](../README.md#vortex-editor-level-v1) belongs to the editor. Game import and export contracts remain open.
 8. Structural changes to Vortex require explicit owner approval under VORTEX-ARCH-001.
 
 ## First Development Milestone
@@ -99,7 +99,7 @@ Editor development must not require changes to their existing behavior.
 - Representation of persistent editable scenes.
 - Relationship between authored geometry and prepared render scenes.
 - Supporting grid-based and segment-based level layouts.
-- Stable object identifiers and project serialization.
+- Identity beyond individual walls and multi-level project serialization.
 - Game-specific import and export capabilities.
 
 These decisions will be resolved incrementally from real implementation requirements.
