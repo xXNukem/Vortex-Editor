@@ -26,16 +26,19 @@ private:
 struct WallTools {
     enum class Part { None, Body, A, B };
     WallEditor editor;
-    bool drawing = false;
+    enum class Tool { Select, Wall, Camera };
+    Tool tool = Tool::Select;
     bool snap = true;
     int interval = 32;
-    std::optional<Point2D> first;
+    std::optional<Point2D> first; // Wall start or pending camera anchor.
     Part drag = Part::None;
     Point2D grab{};
 
     Point2D snapped(Point2D point) const;
     void cancel();
-    void setDrawing(bool enabled);
+    void setTool(Tool next);
 };
 
-void drawViewport(Viewport2D& view, WallTools& tools);
+struct SDL_Window;
+struct Preview3D;
+void drawViewport(Viewport2D& view, WallTools& tools, Preview3D& preview, SDL_Window* window, bool allowInput);

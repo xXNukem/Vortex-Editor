@@ -130,7 +130,7 @@ static void checkEditing(Workspace& workspace, const std::function<void()>& fram
     };
 
     key(ImGuiKey_W);
-    CHECK(tools.drawing);
+    CHECK(tools.tool == WallTools::Tool::Wall);
     click(-61, -30);
     click(-60, -29);
     CHECK(editor.walls().empty() && tools.first);
@@ -413,7 +413,7 @@ int main(int, char**) {
     workspace.zoomPercent = 125;
     frame();
     frame();
-    shutdownUI();
+    shutdownUI(workspace);
 
     workspace = {};
     CHECK(initUI(window, renderer, workspace, ini));
@@ -467,7 +467,7 @@ int main(int, char**) {
     checkPoint(workspace.view.center, center);
     const auto saved = editor.walls();
     CHECK(saved == readDocument(level).walls);
-    shutdownUI();
+    shutdownUI(workspace);
     workspace = {};
     CHECK(initUI(window, renderer, workspace, ini));
     files.request(FileAction::Open, tools);
@@ -516,7 +516,7 @@ int main(int, char**) {
     CHECK(files.stage() == FileStage::Confirm);
     files.respond(FileChoice::Discard, workspace.tools);
     CHECK(files.stage() == FileStage::Exit);
-    shutdownUI();
+    shutdownUI(workspace);
     CHECK(SDL_RemovePath(ini));
     CHECK(std::filesystem::remove(level));
     CHECK(std::filesystem::remove(directory));

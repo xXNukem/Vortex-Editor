@@ -1,6 +1,7 @@
 #pragma once
 
 #include "document_ui.h"
+#include "preview.h"
 #include "viewport.h"
 
 struct Workspace {
@@ -10,6 +11,7 @@ struct Workspace {
     bool inspector = true;
     bool resetLayout = true;
     Viewport2D view;
+    Preview3D preview;
     WallTools tools;
     DocumentUI files;
     SDL_Window* window = nullptr;

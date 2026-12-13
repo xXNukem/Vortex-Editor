@@ -11,4 +11,4 @@ void pollEvents(SDL_Window* window, Workspace& workspace);
 bool initUI(SDL_Window* window, SDL_Renderer* renderer, Workspace& workspace, const char* iniPath);
 void beginFrame(SDL_Window* window, const Workspace& workspace);
 void renderFrame(SDL_Renderer* renderer);
-void shutdownUI();
+void shutdownUI(Workspace& workspace);

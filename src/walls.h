@@ -30,6 +30,9 @@ public:
     const LevelDocument& document() const { return document_; }
     const auto& walls() const { return document_.walls; }
     void reset(LevelDocument document = {});
+    // Transient invalidation counters for consumers of committed geometry.
+    std::uint64_t revision() const { return revision_; }
+    std::uint64_t resetRevision() const { return resetRevision_; }
     void markSaved() { originals_.clear(); }
     bool dirty() const { return !originals_.empty(); }
     const Wall* selected() const;
@@ -52,6 +55,7 @@ private:
     void apply(const Change& change, bool forward);
 
     LevelDocument document_;
+    std::uint64_t revision_ = 0, resetRevision_ = 0;
     // Saved values only for IDs that differ, independent of history eviction.
     std::map<WallId, std::optional<Wall>> originals_;
     WallId next_ = 1, selection_ = 0;

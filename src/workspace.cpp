@@ -69,30 +69,35 @@ FileAction fileMenu() {
     return action;
 }
 
-void editMenu(WallTools& tools, bool idle) {
+void editMenu(WallTools& tools, bool idle, bool editing) {
+    using Tool = WallTools::Tool;
     auto& editor = tools.editor;
     const auto& io = ImGui::GetIO();
     const bool mac = io.ConfigMacOSXBehaviors;
+    const bool canDelete = editing && tools.tool != Tool::Camera && editor.selected();
     bool undo = false, redo = false, erase = false;
     if (ImGui::BeginMenu("Edit")) {
         undo = ImGui::MenuItem("Undo", mac ? "Cmd+Z" : "Ctrl+Z", false, editor.canUndo());
         redo = ImGui::MenuItem("Redo", mac ? "Cmd+Shift+Z" : "Ctrl+Shift+Z", false, editor.canRedo());
         ImGui::Separator();
-        erase = ImGui::MenuItem("Delete Wall", "Delete", false, editor.selected() != nullptr);
+        erase = ImGui::MenuItem("Delete Wall", "Delete", false, canDelete);
         ImGui::EndMenu();
     }
     if (idle && shortcutsEnabled()) {
-        if (tools.drag != WallTools::Part::None && ImGui::IsKeyPressed(ImGuiKey_Escape))
+        if (editing && (tools.drag != WallTools::Part::None || tools.first) && ImGui::IsKeyPressed(ImGuiKey_Escape))
             tools.cancel();
         if (!ImGui::IsAnyItemActive()) {
             // ImGui maps the logical Ctrl modifier to Command on macOS.
             undo |= ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z);
             redo |= ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z);
-            erase |= ImGui::IsKeyChordPressed(ImGuiKey_Delete) || ImGui::IsKeyChordPressed(ImGuiKey_Backspace);
-            if (ImGui::IsKeyChordPressed(ImGuiKey_V)) tools.setDrawing(false);
-            if (ImGui::IsKeyChordPressed(ImGuiKey_W)) tools.setDrawing(true);
+        }
+        if (editing && !ImGui::IsAnyItemActive()) {
+            if (canDelete)
+                erase |= ImGui::IsKeyChordPressed(ImGuiKey_Delete) || ImGui::IsKeyChordPressed(ImGuiKey_Backspace);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_V)) tools.setTool(Tool::Select);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_W)) tools.setTool(Tool::Wall);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_C)) tools.setTool(Tool::Camera);
             if (ImGui::IsKeyChordPressed(ImGuiKey_G)) tools.snap = !tools.snap;
-            if (ImGui::IsKeyChordPressed(ImGuiKey_Escape)) tools.cancel();
         }
     }
     if (undo || redo || erase) tools.cancel();
@@ -153,7 +158,7 @@ FileAction menuBar(Workspace& workspace) {
         const bool idle = workspace.files.stage() == FileStage::Idle;
         ImGui::BeginDisabled(!idle);
         action = fileMenu();
-        editMenu(workspace.tools, idle);
+        editMenu(workspace.tools, idle, !workspace.preview.active);
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Resources", nullptr, &workspace.resources);
             ImGui::MenuItem("Viewport", nullptr, &workspace.viewport);
@@ -252,21 +257,32 @@ bool drawWorkspace(Workspace& workspace) {
     ImGui::DockSpaceOverViewport(dockspace);
 
     panel("Resources", workspace.resources, "No project loaded");
+    bool visible = false;
     if (workspace.viewport) {
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_DockingEmptyBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
-        if (ImGui::Begin("Viewport", &workspace.viewport,
-                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
-            drawViewport(workspace.view, workspace.tools);
+        visible = ImGui::Begin("Viewport", &workspace.viewport,
+                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        if (visible && workspace.viewport)
+            drawViewport(workspace.view, workspace.tools, workspace.preview, workspace.window,
+                         workspace.files.stage() == FileStage::Idle && action == FileAction::None);
         ImGui::End();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
+    }
+    if (!visible || !workspace.viewport) {
+        workspace.preview.release(workspace.window);
+        if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
     }
     auto& editor = workspace.tools.editor;
     if (!editor.selected()) {
         panel("Inspector", workspace.inspector, "Nothing selected");
     } else if (workspace.inspector) {
-        if (ImGui::Begin("Inspector", &workspace.inspector)) wallInspector(editor);
+        if (ImGui::Begin("Inspector", &workspace.inspector)) {
+            ImGui::BeginDisabled(workspace.preview.active);
+            wallInspector(editor);
+            ImGui::EndDisabled();
+        }
         ImGui::End();
     }
     if (previous != preferences()) ImGui::MarkIniSettingsDirty();

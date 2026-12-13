@@ -27,12 +27,26 @@ bool createEditorWindow(SDL_Window** window, SDL_Renderer** renderer) {
 
 void pollEvents(SDL_Window* window, Workspace& workspace) {
     SDL_Event event;
+    const auto id = SDL_GetWindowID(window);
+    auto& preview = workspace.preview;
     while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_RENDER_DEVICE_RESET && event.render.windowID == id)
+            preview.texture.reset();
+        if (preview.captured && event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == id) {
+            preview.mouseDelta += event.motion.xrel;
+            continue; // Relative look motion must not move ImGui's pointer.
+        }
         ImGui_ImplSDL3_ProcessEvent(&event);
-        if (event.type == SDL_EVENT_QUIT ||
-            (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-             event.window.windowID == SDL_GetWindowID(window)))
-            workspace.files.request(FileAction::Exit, workspace.tools);
+        const bool closing = event.type == SDL_EVENT_QUIT ||
+            (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == id);
+        const bool lostFocus = (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+            event.type == SDL_EVENT_WINDOW_HIDDEN || event.type == SDL_EVENT_WINDOW_MINIMIZED) &&
+            event.window.windowID == id;
+        if (closing || lostFocus) {
+            preview.release(window);
+            if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
+        }
+        if (closing) workspace.files.request(FileAction::Exit, workspace.tools);
     }
 }
 
@@ -45,7 +59,7 @@ bool initUI(SDL_Window* window, SDL_Renderer* renderer, Workspace& workspace, co
     if (!ImGui_ImplSDL3_InitForSDLRenderer(window, renderer) ||
         !ImGui_ImplSDLRenderer3_Init(renderer)) {
         SDL_Log("Dear ImGui initialization failed: %s", SDL_GetError());
-        shutdownUI();
+        shutdownUI(workspace);
         return false;
     }
 
@@ -75,7 +89,9 @@ void renderFrame(SDL_Renderer* renderer) {
     ImGui_ImplSDLRenderer3_RenderDrawData(data, renderer);
 }
 
-void shutdownUI() {
+void shutdownUI(Workspace& workspace) {
+    workspace.preview.release(workspace.window);
+    workspace.preview = {};
     ImGuiIO& io = ImGui::GetIO();
     if (io.BackendRendererUserData) ImGui_ImplSDLRenderer3_Shutdown();
     if (io.BackendPlatformUserData) ImGui_ImplSDL3_Shutdown();

@@ -90,15 +90,24 @@ The aim is to provide a practical, native environment for both:
 
 ## Status
 
-The desktop workspace runs independently of Vortex Engine. Edit walls on a navigable 2D grid and save or reopen one Vortex Editor level at a time.
+Edit walls on a 2D grid, preview them with Vortex Engine’s CPU renderer and save or reopen one Vortex Editor level at a time.
 
 ## Build and run
 
-Use CMake 3.21+, a C++17 compiler, SDL 3.2+ with its CMake package and the pinned Dear ImGui docking submodule. CMake uses an installed nlohmann_json 3.12 package when available. Otherwise the first configure downloads version 3.12.0 and verifies its SHA-256 digest. On macOS with Homebrew SDL3, run these commands from the repository root.
+Use CMake 3.21+, a C++17 compiler, SDL 3.2+ with its CMake package and the pinned Dear ImGui docking submodule. CMake uses an installed nlohmann_json 3.12 package when available. Otherwise the first configure downloads version 3.12.0 and verifies its SHA-256 digest.
+
+The editor requires an installed Vortex Engine package with the CPU component. The following commands assume a separate [Vortex Engine](https://github.com/xXNukem/Vortex-Engine) checkout at `../VortexEngine`. Adjust the source path to match your checkout. To reuse an installation, skip the engine build and set `Vortex_DIR` to the directory containing `VortexConfig.cmake`.
+
+On macOS with Homebrew SDL3, run these commands from the editor repository root.
 
 ```sh
 git submodule update --init
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)"
+cmake -S ../VortexEngine -B build/vortex-build -DCMAKE_BUILD_TYPE=Debug \
+  -DBUILD_TESTING=OFF -DVORTEX_ENABLE_SDL3=OFF -DVORTEX_ENABLE_GPU=OFF \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/vortex"
+cmake --build build/vortex-build --parallel
+cmake --install build/vortex-build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$PWD/build/vortex;$(brew --prefix sdl3)"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ./build/VortexEditor
@@ -107,7 +116,10 @@ ctest --test-dir build --output-on-failure
 For Windows x64 with Visual Studio, initialize the same submodule and set `SDL3_DIR` to the directory containing the x64 SDL3 package configuration. Make the SDL3 DLL available on `PATH` for shared builds. From PowerShell, run
 
 ```powershell
-cmake -S . -B build -A x64 -DSDL3_DIR="$env:SDL3_DIR"
+cmake -S ../VortexEngine -B build/vortex-build -A x64 -DBUILD_TESTING=OFF -DVORTEX_ENABLE_SDL3=OFF -DVORTEX_ENABLE_GPU=OFF
+cmake --build build/vortex-build --config Debug --parallel
+cmake --install build/vortex-build --config Debug --prefix "$PWD/build/vortex"
+cmake -S . -B build -A x64 -DSDL3_DIR="$env:SDL3_DIR" -DCMAKE_PREFIX_PATH="$PWD/build/vortex"
 cmake --build build --config Debug --parallel
 ctest --test-dir build -C Debug --output-on-failure
 .\build\Debug\VortexEditor.exe
@@ -139,6 +151,22 @@ Scroll over the canvas to zoom around the pointer. Drag with the middle mouse bu
 Green marks the selection and blue shows a preview. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. Moving a whole wall snaps the displacement to preserve its shape. Zoom changes the visual grid independently. Inspector accepts exact coordinates even with Snap enabled. Press Enter or leave a field to commit.
 
 `src/walls.h` defines a wall with a stable 64-bit ID, two double-precision endpoints and a 16-bit material ID (initially 0). Edit the material number in Inspector. The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
+
+### 3D preview
+
+Choose **3D** in the Viewport toolbar. Click inside the image to capture the mouse. Move with **W/S**, strafe with **A/D**, and move the mouse horizontally to turn. Press **Escape** to release the pointer before using other controls. **Reset Camera** returns to the level bounds. **2D** restores the editing canvas with its previous zoom and center.
+
+The initial view looks diagonally from the bounds midpoint. For a single wall, it faces the midpoint from one side. This framing works for rectangular rooms but does not detect enclosed space. The Inspector is read-only in 3D. Undo and redo remain available.
+
+**Collision** starts enabled. The camera slides along walls and stops at corners. Use **R** to set the radius to 4, 8 (default), 12 or 16 world units. Clear **Collision** to pass through walls. If an edit or a larger radius puts the camera inside a wall’s clearance, move away from the contact. If the center lies exactly on a wall, reposition in 2D or temporarily disable collision.
+
+### Positioning the preview camera
+
+The blue marker on the 2D map shows the shared 3D position, facing direction and horizontal field of view. Select **Camera** (`C`) and click to move the camera without changing its angle. Drag from a new position to aim, or drag from the center of the existing marker to turn in place. The pending direction appears in amber. Release to confirm or press **Escape** before releasing to cancel. A red marker indicates insufficient clearance. With collision enabled, an invalid placement leaves the previous pose intact.
+
+Placement uses the exact map position, independent of wall snapping. **Select** (`V`) and **Wall** (`W`) resume geometry editing. Switching views preserves the preview camera. **Center** only affects the 2D map. Camera movement and collision settings stay out of undo history and `.velevel` files.
+
+To validate the preview, draw four walls around a rectangle, assign a different material number to one side and switch to 3D. Walk diagonally into a wall and then a corner. Disable collision, cross a wall and check the marker in 2D. Drag to place the camera back inside, switch to 3D and verify the direction. Release the pointer, resize and redock the panel, then return to 2D. Move a wall, revisit 3D and compare undo and redo. Save, reopen and check the same geometry. Check focus loss and Escape on each target platform. See [CPU preview integration](docs/engine-integration.md#cpu-preview) for the rendering path and limits.
 
 ### Level documents
 

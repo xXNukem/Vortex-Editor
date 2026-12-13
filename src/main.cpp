@@ -40,7 +40,7 @@ int run(SDL_Window* window, SDL_Renderer* renderer) {
         if (!running) break;
     }
 
-    shutdownUI();
+    shutdownUI(workspace);
     return 0;
 }
 } // namespace

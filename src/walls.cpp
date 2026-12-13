@@ -18,7 +18,9 @@ bool Wall::operator==(const Wall& other) const {
 }
 
 void WallEditor::reset(LevelDocument document) {
+    const auto revision = revision_ + 1;
     *this = WallEditor{};
+    resetRevision_ = revision_ = revision;
     document_ = std::move(document);
     if (!walls().empty()) next_ = walls().rbegin()->first + 1;
 }
@@ -63,6 +65,7 @@ void WallEditor::eraseSelected() {
 }
 
 void WallEditor::apply(const Change& change, bool forward) {
+    ++revision_;
     draft_.reset();
     const auto& value = forward ? change.after : change.before;
     const auto& prior = forward ? change.before : change.after;
