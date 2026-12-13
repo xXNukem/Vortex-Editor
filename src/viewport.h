@@ -1,9 +1,11 @@
 #pragma once
 
+#include "walls.h"
+
 // The camera stores the world point at the canvas midpoint. Screen positions use
 // ImGui window coordinates, before framebuffer scaling. World Y increases upward.
 struct Viewport2D {
-    struct Point { double x, y; };
+    using Point = Point2D;
     Point center{};
 
     void setCanvas(Point midpoint, double uiScale);
@@ -21,4 +23,19 @@ private:
     double wheelSteps_ = 0;
 };
 
-void drawViewport(Viewport2D& view);
+struct WallTools {
+    enum class Part { None, Body, A, B };
+    WallEditor editor;
+    bool drawing = false;
+    bool snap = true;
+    int interval = 32;
+    std::optional<Point2D> first;
+    Part drag = Part::None;
+    Point2D grab{};
+
+    Point2D snapped(Point2D point) const;
+    void cancel();
+    void setDrawing(bool enabled);
+};
+
+void drawViewport(Viewport2D& view, WallTools& tools);

@@ -9,6 +9,7 @@ struct Workspace {
     bool inspector = true;
     bool resetLayout = true;
     Viewport2D view;
+    WallTools tools;
 };
 
 void loadWorkspace(Workspace& workspace);

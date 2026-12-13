@@ -9,6 +9,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <tuple>
 
 namespace {
 // Keep the prototype's DockSpaceOverViewport ID so existing dock assignments survive.
@@ -42,6 +43,70 @@ void scaleMenu(int& zoom) {
     ImGui::EndMenu();
 }
 
+void editMenu(WallTools& tools) {
+    auto& editor = tools.editor;
+    const auto& io = ImGui::GetIO();
+    const bool mac = io.ConfigMacOSXBehaviors;
+    bool undo = false, redo = false, erase = false;
+    if (ImGui::BeginMenu("Edit")) {
+        undo = ImGui::MenuItem("Undo", mac ? "Cmd+Z" : "Ctrl+Z", false, editor.canUndo());
+        redo = ImGui::MenuItem("Redo", mac ? "Cmd+Shift+Z" : "Ctrl+Shift+Z", false, editor.canRedo());
+        ImGui::Separator();
+        erase = ImGui::MenuItem("Delete Wall", "Delete", false, editor.selected() != nullptr);
+        ImGui::EndMenu();
+    }
+    if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+        if (tools.drag != WallTools::Part::None && ImGui::IsKeyPressed(ImGuiKey_Escape))
+            tools.cancel();
+        if (!ImGui::IsAnyItemActive()) {
+            // ImGui maps the logical Ctrl modifier to Command on macOS.
+            undo |= ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z);
+            redo |= ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z);
+            erase |= ImGui::IsKeyChordPressed(ImGuiKey_Delete) || ImGui::IsKeyChordPressed(ImGuiKey_Backspace);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_V)) tools.setDrawing(false);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_W)) tools.setDrawing(true);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_G)) tools.snap = !tools.snap;
+            if (ImGui::IsKeyChordPressed(ImGuiKey_Escape)) tools.cancel();
+        }
+    }
+    if (undo || redo || erase) tools.cancel();
+    if (undo) editor.undo();
+    else if (redo) editor.redo();
+    else if (erase) editor.eraseSelected();
+}
+
+void wallInspector(WallEditor& editor) {
+    const auto* wall = editor.current();
+    ImGui::PushID(static_cast<int>(wall->id));
+    ImGui::Text("Wall #%llu", static_cast<unsigned long long>(wall->id));
+    ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
+    for (int end = 0; end < 2; ++end) {
+        ImGui::PushID(end);
+        ImGui::SeparatorText(end == 0 ? "Start" : "End");
+        for (int axis = 0; axis < 2; ++axis) {
+            Wall next = *editor.current();
+            auto& point = end == 0 ? next.a : next.b;
+            auto& value = axis == 0 ? point.x : point.y;
+            ImGui::SetNextItemWidth(-2 * ImGui::GetFontSize());
+            if (ImGui::InputDouble(axis == 0 ? "X" : "Y", &value, 0, 0, "%.15g")) {
+                if (!editor.preview(next.a, next.b))
+                    ImGui::SetTooltip("Use distinct, finite endpoints");
+            }
+            if (ImGui::IsItemDeactivated()) {
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape)) editor.cancel();
+                else editor.commit();
+            }
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopItemFlag();
+    wall = editor.current();
+    ImGui::Separator();
+    ImGui::TextWrapped("Length  %.6g", wall->length());
+    ImGui::TextWrapped("Material ID  %u", static_cast<unsigned>(wall->material));
+    ImGui::PopID();
+}
+
 bool menuBar(Workspace& workspace) {
     bool running = true;
     if (ImGui::BeginMainMenuBar()) {
@@ -49,7 +114,7 @@ bool menuBar(Workspace& workspace) {
             if (ImGui::MenuItem("Exit")) running = false;
             ImGui::EndMenu();
         }
-        ImGui::BeginMenu("Edit", false);
+        editMenu(workspace.tools);
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Resources", nullptr, &workspace.resources);
             ImGui::MenuItem("Viewport", nullptr, &workspace.viewport);
@@ -138,7 +203,10 @@ void loadWorkspace(Workspace& workspace) {
 }
 
 bool drawWorkspace(Workspace& workspace) {
-    const Workspace previous = workspace;
+    auto preferences = [&] {
+        return std::make_tuple(workspace.zoomPercent, workspace.resources, workspace.viewport, workspace.inspector);
+    };
+    const auto previous = preferences();
     const bool running = menuBar(workspace);
     if (workspace.resetLayout) buildLayout(workspace);
     ImGui::DockSpaceOverViewport(dockspace);
@@ -149,14 +217,18 @@ bool drawWorkspace(Workspace& workspace) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         if (ImGui::Begin("Viewport", &workspace.viewport,
                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
-            drawViewport(workspace.view);
+            drawViewport(workspace.view, workspace.tools);
         ImGui::End();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
     }
-    panel("Inspector", workspace.inspector, "Nothing selected");
-    if (previous.zoomPercent != workspace.zoomPercent || previous.resources != workspace.resources ||
-        previous.viewport != workspace.viewport || previous.inspector != workspace.inspector)
-        ImGui::MarkIniSettingsDirty();
+    auto& editor = workspace.tools.editor;
+    if (!editor.selected()) {
+        panel("Inspector", workspace.inspector, "Nothing selected");
+    } else if (workspace.inspector) {
+        if (ImGui::Begin("Inspector", &workspace.inspector)) wallInspector(editor);
+        ImGui::End();
+    }
+    if (previous != preferences()) ImGui::MarkIniSettingsDirty();
     return running;
 }

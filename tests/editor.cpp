@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <string>
 
@@ -56,6 +57,181 @@ static void checkCamera() {
     }
 }
 
+static void checkHistory() {
+    WallEditor editor;
+    CHECK(!editor.create({1, 2}, {1, 2}));
+    CHECK(!editor.create({0, 0}, {INFINITY, 0}));
+    CHECK(!editor.canUndo());
+    CHECK(editor.create({-3, 0}, {0, 4}));
+    const auto id = editor.selected()->id;
+    CHECK(editor.selected()->length() == 5 && editor.selected()->material == 0);
+    CHECK(!editor.preview({0, 4}, {0, 4}));
+    editor.commit();
+    editor.eraseSelected();
+    CHECK(editor.walls().empty());
+    editor.undo();
+    CHECK(editor.selected()->id == id);
+    editor.redo();
+    CHECK(editor.walls().empty());
+    editor.undo();
+    CHECK(editor.selected()->id == id);
+    editor.undo();
+    CHECK(editor.walls().empty());
+    editor.redo();
+    CHECK(editor.selected()->id == id);
+    CHECK(editor.create({0, 0}, {1, 1}));
+    const auto discarded = editor.selected()->id;
+    editor.undo();
+    CHECK(editor.create({1, 1}, {2, 2}));
+    CHECK(editor.selected()->id > discarded && !editor.canRedo());
+    for (int i = 0; i < 140; ++i) CHECK(editor.create({0, 0}, {1, double(i)}));
+    int count = 0;
+    while (editor.canUndo()) {
+        editor.undo();
+        ++count;
+    }
+    CHECK(count == 128 && editor.walls().size() == 14);
+}
+
+static void checkEditing(Workspace& workspace, const std::function<void()>& frame) {
+    auto& tools = workspace.tools;
+    auto& editor = tools.editor;
+    auto& view = workspace.view;
+    auto& io = ImGui::GetIO();
+    auto key = [&](ImGuiKey code) {
+        io.AddKeyEvent(code, true);
+        frame();
+        io.AddKeyEvent(code, false);
+        frame();
+    };
+    auto history = [&](bool redo) {
+        const auto mod = io.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+        io.AddKeyEvent(mod, true);
+        if (redo) io.AddKeyEvent(ImGuiMod_Shift, true);
+        key(ImGuiKey_Z);
+        if (redo) io.AddKeyEvent(ImGuiMod_Shift, false);
+        io.AddKeyEvent(mod, false);
+        frame();
+    };
+    auto button = [&](bool down) {
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, down);
+        frame();
+    };
+    auto move = [&](double x, double y) {
+        const auto p = view.worldToScreen({x, y});
+        io.AddMousePosEvent(std::round(p.x), std::round(p.y));
+        frame();
+    };
+    auto click = [&](double x, double y) {
+        move(x, y);
+        button(true);
+        button(false);
+    };
+
+    key(ImGuiKey_W);
+    CHECK(tools.drawing);
+    click(-61, -30);
+    click(-60, -29);
+    CHECK(editor.walls().empty() && tools.first);
+    click(63, -32);
+    CHECK(editor.walls().size() == 1 && !tools.first);
+    const auto id = editor.selected()->id;
+    checkPoint(editor.selected()->a, {-64, -32});
+    checkPoint(editor.selected()->b, {64, -32});
+    click(0, 32);
+    key(ImGuiKey_Escape);
+    CHECK(!tools.first && editor.walls().size() == 1);
+    key(ImGuiKey_V);
+    click(0, 64);
+    CHECK(!editor.selected());
+
+    move(0, -30);
+    button(true);
+    move(16, 0);
+    move(32, 32);
+    CHECK(editor.selected() && editor.selected()->id == id);
+    checkPoint(editor.current()->a, {-32, 32});
+    checkPoint(editor.selected()->a, {-64, -32});
+    button(false);
+    checkPoint(editor.selected()->b, {96, 32});
+    history(false);
+    checkPoint(editor.selected()->a, {-64, -32});
+    history(true);
+    checkPoint(editor.selected()->a, {-32, 32});
+
+    // An endpoint takes priority over a body at the same screen position.
+    CHECK(editor.create({-32, -64}, {-32, 96}));
+    move(-32, 32);
+    button(true);
+    CHECK(tools.drag == WallTools::Part::A && editor.selected()->id == id);
+    move(-67, 63);
+    button(false);
+    checkPoint(editor.selected()->a, {-64, 64});
+    checkPoint(editor.selected()->b, {96, 32});
+    history(false);
+    checkPoint(editor.selected()->a, {-32, 32});
+    history(true);
+    move(-64, 64);
+    button(true);
+    move(0, 0);
+    key(ImGuiKey_Escape);
+    button(false);
+    checkPoint(editor.selected()->a, {-64, 64});
+
+    // Direct input keeps exact values and groups the entire field edit.
+    const auto top = ImGui::FindWindowByName("Inspector")->InnerRect.Min;
+    const float ui = ImGui::GetStyle().FontScaleMain;
+    io.AddMousePosEvent(top.x + 36 * ui, top.y + 79 * ui);
+    frame();
+    button(true);
+    button(false);
+    io.AddInputCharactersUTF8("-72");
+    frame();
+    io.AddInputCharactersUTF8(".25");
+    frame();
+    checkPoint(editor.current()->a, {-72.25, 64});
+    key(ImGuiKey_Backspace);
+    CHECK(editor.walls().size() == 2);
+    io.AddInputCharactersUTF8("5");
+    frame();
+    key(ImGuiKey_Enter);
+    frame();
+    checkPoint(editor.selected()->a, {-72.25, 64});
+    history(false);
+    checkPoint(editor.selected()->a, {-64, 64});
+    history(true);
+    checkPoint(editor.selected()->a, {-72.25, 64});
+    key(ImGuiKey_Backspace);
+    CHECK(editor.walls().size() == 1 && !editor.selected());
+    history(false);
+    CHECK(editor.selected()->id == id);
+    key(ImGuiKey_Delete);
+    CHECK(!editor.selected() && !editor.canRedo());
+
+    key(ImGuiKey_G);
+    CHECK(!tools.snap);
+    checkPoint(tools.snapped({-5.5, 6.25}), {-5.5, 6.25});
+    tools.interval = 8;
+    key(ImGuiKey_G);
+    checkPoint(tools.snapped({-12, 12}), {-16, 16});
+    workspace.zoomPercent = 150;
+    frame();
+    frame();
+    // Offset the click by a fixed screen distance at different camera zooms.
+    for (double wheel : {-6.0, 12.0}) {
+        view.zoomAt(view.worldToScreen(view.center), wheel);
+        frame();
+        const auto p = view.worldToScreen({-32, 0});
+        io.AddMousePosEvent(std::round(p.x) + 4 * ImGui::GetStyle().FontScaleMain, std::round(p.y));
+        frame();
+        button(true);
+        CHECK(tools.drag == WallTools::Part::Body);
+        button(false);
+        click(0, 0);
+        CHECK(!editor.selected());
+    }
+}
+
 static void checkLayout() {
     auto* left = ImGui::FindWindowByName("Resources");
     auto* center = ImGui::FindWindowByName("Viewport");
@@ -68,6 +244,7 @@ static void checkLayout() {
 
 int main(int, char**) {
     checkCamera();
+    checkHistory();
     CHECK(uiScale(1, 1, 0) == 1);
     CHECK(uiScale(2, 2, 0) == 1);
     CHECK(uiScale(1.5f, 1, 0) == 1.5f);
@@ -235,6 +412,11 @@ int main(int, char**) {
     frame();
     checkLayout();
     CHECK(workspace.inspector && workspace.zoomPercent == 125);
+    workspace.zoomPercent = 0;
+    frame();
+    frame();
+    checkEditing(workspace, frame);
+
     SDL_Event close{};
     close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
     close.window.windowID = SDL_GetWindowID(window);

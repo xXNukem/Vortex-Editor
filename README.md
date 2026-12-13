@@ -90,7 +90,7 @@ The aim is to provide a practical, native environment for both:
 
 ## Status
 
-The desktop workspace runs independently of Vortex Engine. Resources and Inspector show empty states. Viewport provides a navigable 2D grid.
+The desktop workspace runs independently of Vortex Engine. Viewport supports in-memory wall editing on a navigable 2D grid. Closing the editor discards the walls and edit history.
 
 ## Build and run
 
@@ -124,6 +124,21 @@ Drag tabs to move or dock panels and drag dividers to resize them. **View** togg
 Scroll over the canvas to zoom around the pointer. Drag with the middle mouse button to pan. **Center** returns to the origin at the current zoom. The bottom bar shows world coordinates, the minor grid interval in world units and the camera zoom. Every fourth line is a major division.
 
 `src/viewport.cpp` uses double precision with X increasing rightward and Y upward. At 100% camera zoom and 100% UI scale, one world unit spans one logical screen unit. The camera keeps its center and zoom through resizing, docking and UI scale changes. Camera state lasts for the session.
+
+### Editing walls
+
+| Control | Action |
+| --- | --- |
+| **Wall** (`W`) | Click the first endpoint, then click the second to commit. Each pair creates one independent wall. |
+| **Select** (`V`) | Click a wall, drag its body to translate it or drag an endpoint to reshape it. Click empty space to clear the selection. |
+| **Snap** (`G`) | Toggle grid snapping. Choose a world interval from 1 to 128 in powers of two. The default is 32. |
+| **Escape** | Cancel the pending wall, drag or field edit. |
+| **Delete** or **Backspace** | Delete the selected wall outside text fields. |
+| **Edit → Undo / Redo** | Press Cmd+Z / Cmd+Shift+Z on macOS or Ctrl+Z / Ctrl+Shift+Z on Windows. |
+
+Green marks the selection and blue shows a preview. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. Moving a whole wall snaps the displacement to preserve its shape. Zoom changes the visual grid independently. Inspector accepts exact coordinates even with Snap enabled. Press Enter or leave a field to commit.
+
+`src/walls.h` defines a wall with a stable session ID, two double-precision endpoints and a reserved 16-bit material ID (initially 0). The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
 
 ### Interface scale and settings
 

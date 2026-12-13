@@ -26,7 +26,7 @@ target_include_directories(imgui PUBLIC
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3)
 
-add_library(editor_ui STATIC src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp)
+add_library(editor_ui STATIC src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp src/walls.cpp)
 target_include_directories(editor_ui PUBLIC src)
 target_link_libraries(editor_ui PUBLIC SDL3::SDL3 imgui)
 
