@@ -50,7 +50,7 @@ Original gameplay rules and proprietary formats must not become engine dependenc
 | Generic authored Scene module | Planned |
 | Generic Resources module | Planned |
 | High-level Runtime module | Planned |
-| First-party editing application | Not yet implemented |
+| First-party editing application | Standalone workspace available in Vortex Editor. Engine preview is pending. |
 
 Planned engine modules are responsibilities defined by the architecture contract, not authorization to create new targets or APIs.
 

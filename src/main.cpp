@@ -1,43 +1,60 @@
+#include "ui.h"
+#include "workspace.h"
+
 #include <SDL3/SDL.h>
-#include <cstdio>
+#include <SDL3/SDL_main.h>
 
-int main(int, char**) {
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
-        return 1;
+#include <string>
+
+namespace {
+int run(SDL_Window* window, SDL_Renderer* renderer) {
+    std::string iniPath;
+    if (char* directory = SDL_GetPrefPath("Vortex", "Vortex Editor")) {
+        iniPath = std::string(directory) + "workspace.ini";
+        SDL_free(directory);
+    } else {
+        SDL_Log("Preferences unavailable: %s", SDL_GetError());
     }
 
-    SDL_Window* window = SDL_CreateWindow("Vortex Editor", 1280, 800, SDL_WINDOW_RESIZABLE);
-    if (!window) {
-        std::fprintf(stderr, "Window creation failed: %s\n", SDL_GetError());
-        SDL_Quit();
+    Workspace workspace;
+    if (!initUI(window, renderer, workspace, iniPath.empty() ? nullptr : iniPath.c_str()))
         return 1;
-    }
 
-    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
-    if (!renderer) {
-        std::fprintf(stderr, "Renderer creation failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
-    }
-
-    bool running = true;
-    SDL_Event event;
-
-    while (running) {
-        while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_QUIT) running = false;
+    while (pollEvents(window)) {
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
+            SDL_Delay(50);
+            continue;
         }
 
-        SDL_SetRenderDrawColor(renderer, 25, 27, 32, 255);
-        SDL_RenderClear(renderer);
+        beginFrame(window, workspace);
+        const bool running = drawWorkspace(workspace);
+        renderFrame(renderer);
         SDL_RenderPresent(renderer);
+        if (!running) break;
         SDL_Delay(16);
     }
 
-    SDL_DestroyRenderer(renderer);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    shutdownUI();
     return 0;
+}
+} // namespace
+
+int main(int, char**) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        SDL_Log("SDL initialization failed: %s", SDL_GetError());
+        return 1;
+    }
+
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    int result = 1;
+    if (createEditorWindow(&window, &renderer)) {
+        result = run(window, renderer);
+        SDL_DestroyRenderer(renderer);
+        SDL_DestroyWindow(window);
+    } else {
+        SDL_Log("SDL window or renderer creation failed: %s", SDL_GetError());
+    }
+    SDL_Quit();
+    return result;
 }

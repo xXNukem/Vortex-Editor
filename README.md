@@ -90,9 +90,46 @@ The aim is to provide a practical, native environment for both:
 
 ## Status
 
-Early planning stage.
+The desktop workspace runs independently of Vortex Engine. Resources and Inspector show empty states. Viewport is reserved for future engine integration.
 
-The repository currently defines the direction and scope of the tool. Implementation work will begin incrementally, starting from the scene/project foundation.
+## Build and run
+
+Use CMake 3.21+, a C++17 compiler, SDL3 with its CMake package and the pinned Dear ImGui docking submodule. On macOS with Homebrew SDL3, run these commands from the repository root.
+
+```sh
+git submodule update --init
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)"
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+./build/VortexEditor
+```
+
+For Windows x64 with Visual Studio, initialize the same submodule and set `SDL3_DIR` to the directory containing the x64 SDL3 package configuration. Make the SDL3 DLL available on `PATH` for shared builds. From PowerShell, run
+
+```powershell
+cmake -S . -B build -A x64 -DSDL3_DIR="$env:SDL3_DIR"
+cmake --build build --config Debug --parallel
+ctest --test-dir build -C Debug --output-on-failure
+.\build\Debug\VortexEditor.exe
+```
+
+## Workspace and display scaling
+
+`src/main.cpp` owns the application lifetime and event loop. `src/ui.cpp` connects SDL3, SDL_Renderer and Dear ImGui. `src/appearance.cpp` defines the theme and scale. `src/workspace.cpp` owns the menus, panels, docking and settings.
+
+Drag tabs to move or dock panels and drag dividers to resize them. **View** toggles panels. **View → Restore Default Layout** reopens all three panels with Resources on the left, Viewport in the center and Inspector on the right. It preserves the scale setting.
+
+**View → UI Scale → Auto** is the default. Each frame, the editor divides SDL's window display scale by its pixel density to get the scale in window coordinates. Manual percentages (90–200%) multiply that value. On a scale change, the editor reapplies the base style and adjusts the embedded vector font. ImGui handles glyph density through its dynamic atlas. Mouse coordinates stay in window units and SDL_Renderer applies the framebuffer scale once.
+
+ImGui saves docking, panel visibility and zoom automatically in `workspace.ini` under `SDL_GetPrefPath("Vortex", "Vortex Editor")`, including on normal shutdown. On first launch the editor can import a docked or repositioned prototype layout from `imgui.ini` in the working directory. It leaves the original file untouched. Three overlapping, undocked prototype panels receive the default layout.
+
+### HiDPI validation
+
+CTest uses a hidden SDL window to check scale changes, font density, mouse-to-framebuffer alignment, docking, settings reload and layout reset. The following hardware checks remain manual.
+
+- On Retina, a conventional display and Windows x64 at 100%, 150% and 200%, check text sharpness and click targets near all four edges.
+- Move the running window between displays with different scales. Change the OS scale, resize the window and check menu positioning, tab dragging and divider hit areas.
+- Switch between manual zoom and Auto repeatedly. Confirm the original spacing returns. Restart with a custom layout and a hidden panel, then restore the default layout.
 
 ## License
 
