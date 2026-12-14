@@ -8,11 +8,14 @@
 #include <imgui_internal.h>
 #include <png.h>
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 namespace fs = std::filesystem;
 #define CHECK(test) do { if (!(test)) throw std::runtime_error( \
@@ -32,6 +35,14 @@ void rejects(Operation operation) {
     throw std::runtime_error("Expected failure");
 }
 
+void writePNG(png_image& image, const void* pixels, const fs::path& path) {
+    png_alloc_size_t size = 0;
+    CHECK(png_image_write_to_memory(&image, nullptr, &size, 0, pixels, 0, nullptr));
+    std::vector<char> bytes(size);
+    CHECK(png_image_write_to_memory(&image, bytes.data(), &size, 0, pixels, 0, nullptr));
+    CHECK(std::ofstream(path, std::ios::binary).write(bytes.data(), size));
+}
+
 void png(const fs::path& path, unsigned width = 3) {
     png_image image{};
     image.version = PNG_IMAGE_VERSION;
@@ -43,17 +54,19 @@ void png(const fs::path& path, unsigned width = 3) {
     pixels[2] = {0, 255, 0};
     pixels[3] = {0, 0, 255};
     pixels[5] = {255, 255, 0};
-    png_alloc_size_t size = 0;
-    CHECK(png_image_write_to_memory(&image, nullptr, &size, 0, pixels.data(), 0, nullptr));
-    std::vector<char> bytes(size);
-    CHECK(png_image_write_to_memory(&image, bytes.data(), &size, 0, pixels.data(), 0, nullptr));
-    CHECK(std::ofstream(path, std::ios::binary).write(bytes.data(), size));
+    writePNG(image, pixels.data(), path);
 }
 
 void assign(WallEditor& editor, std::uint16_t material) {
     const auto wall = *editor.selected();
     CHECK(editor.preview(wall.a, wall.b, material));
     editor.commit();
+}
+
+LevelPlanes globalPlanes() {
+    LevelPlanes planes;
+    planes.mode = SurfaceMode::Global;
+    return planes;
 }
 
 void files(const fs::path& dir, const fs::path& pattern, const fs::path& plain) {
@@ -66,7 +79,7 @@ void files(const fs::path& dir, const fs::path& pattern, const fs::path& plain) 
     std::ofstream(path, std::ios::binary) << legacy;
     ui.request(FileAction::Open, tools);
     ui.fileChosen(path, tools);
-    CHECK(!editor.dirty() && editor.document().materials.empty() && editor.document().planes == LevelPlanes{});
+    CHECK(!editor.dirty() && editor.document().materials.empty() && editor.document().planes == globalPlanes());
     CHECK(editor.walls().at(UINT64_MAX).material == 1 && editor.walls().at(UINT64_MAX).a.x == -25.125);
     editor.select(UINT64_MAX);
     ui.importTexture();
@@ -90,6 +103,8 @@ void files(const fs::path& dir, const fs::path& pattern, const fs::path& plain) 
     editor.redo();
     CHECK(editor.selected()->material == 3 && fs::file_size(path) == legacy.size());
     ui.request(FileAction::Save, tools);
+    CHECK(ui.stage() == FileStage::Upgrade && editor.dirty());
+    ui.respond(FileChoice::Save, tools);
     CHECK(!editor.dirty() && ui.stage() == FileStage::Idle);
     editor.undo();
     CHECK(editor.dirty());
@@ -111,7 +126,7 @@ void files(const fs::path& dir, const fs::path& pattern, const fs::path& plain) 
                       << R"({"id":0,"name":"Pattern","fallback":[1,2,3],"texture":")" << ref
                       << R"("}],"walls":[{"id":"7","a":[-1,2],"b":[0,0],"material":0}]})";
     auto upgraded = readDocument(old);
-    CHECK(upgraded.planes == LevelPlanes{} && upgraded.materials.at(0).image->bytes == original);
+    CHECK(upgraded.planes == globalPlanes() && upgraded.materials.at(0).image->bytes == original);
     upgraded.planes.floor.material = 0;
     writeDocument(old, upgraded);
     const auto reopened = readDocument(old);
@@ -134,13 +149,13 @@ void files(const fs::path& dir, const fs::path& pattern, const fs::path& plain) 
 
     const auto bad = dir / "invalid.velevel";
     const std::string item = R"({"id":65535,"name":"Red","fallback":[255,0,0],"texture":")" + ref + "\"}";
-    auto parse = [&](std::string items) {
+    auto parse = [&](const std::string& items) {
         std::ofstream(bad) << R"({"format":"Vortex Editor Level","version":2,"walls":[],"materials":[)"
                            << items << "]}";
         return readDocument(bad);
     };
     auto v2 = parse(item);
-    CHECK(v2.materials.at(65535).fallback.r == 255 && v2.planes == LevelPlanes{});
+    CHECK(v2.materials.at(65535).fallback.r == 255 && v2.planes == globalPlanes());
     v2.planes.ceiling.material = 65535;
     writeDocument(bad, v2);
     CHECK(readDocument(bad).planes == v2.planes);
@@ -149,6 +164,142 @@ void files(const fs::path& dir, const fs::path& pattern, const fs::path& plain) 
     rejects([&] { parse(std::string(item).replace(item.find("255"), 3, "256")); });
     for (auto reference : {"../bad.png", "/bad.png", "textures/../../bad.png", "C:\\\\bad.png"})
         rejects([&] { parse(std::string(item).replace(item.find(ref), ref.size(), reference)); });
+}
+
+void checkGrille(SDL_Renderer* renderer, const fs::path& dir) {
+    using Color = std::array<std::uint8_t, 4>;
+    auto make = [&](const char* name, Color color, bool grille = false) {
+        const auto path = dir / name;
+        std::array<Color, 64> data;
+        data.fill(color);
+        if (grille) {
+            for (int y = 1; y < 8; y += 2)
+                for (int x = 1; x < 8; x += 2) data[y * 8 + x][3] = 0;
+            data[1][3] = 128;
+            data[9][3] = 127;
+        }
+        png_image image{};
+        image.version = PNG_IMAGE_VERSION;
+        image.width = image.height = 8;
+        image.format = PNG_FORMAT_RGBA;
+        writePNG(image, data.data(), path);
+        return path;
+    };
+    const auto solid = make("solid.png", {250, 30, 40, 255});
+    const auto grid = make("grid.png", {250, 30, 40, 255}, true);
+    WallEditor editor;
+    editor.importTexture(grid);
+    editor.importTexture(solid);
+    editor.importTexture(make("rear.png", {11, 218, 38, 255}));
+    editor.importTexture(make("floor.png", {213, 160, 40, 255}));
+    editor.importTexture(make("sky.png", {89, 128, 255, 255}));
+    CHECK(editor.setPlanes({{4, {}}, {5, {}}, 64, SurfaceMode::Global}));
+    editor.importSprite(make("sprite.png", {11, 22, 252, 255}));
+    auto add = [&](Point2D a, Point2D b, unsigned id) {
+        CHECK(editor.create(a, b));
+        assign(editor, id);
+    };
+    add({128, 128}, {128, -128}, 3);
+    add({48, 48}, {48, 36}, 3); // Opaque control across the first 20 columns.
+    CHECK(editor.createSprite({96, 0}));
+    auto sprite = *editor.selectedSprite();
+    sprite.height = 48;
+    sprite.z = 8;
+    CHECK(editor.previewSprite(sprite));
+    editor.commit();
+
+    struct Frame {
+        std::vector<std::uint32_t> pixels;
+        std::vector<double> depth;
+    };
+    Preview3D preview;
+    auto capture = [&] {
+        preview.syncGeometry(editor);
+        CHECK(preview.place({0, 0, 0}));
+        CHECK(preview.update(editor, renderer, 160, 120));
+        return Frame{preview.pixels, preview.buffers.depth};
+    };
+    const auto back = capture();
+    add({64, 64}, {64, -64}, 2);
+    const auto opaque = capture();
+    assign(editor, 1);
+    const auto masked = capture();
+    int holes = 0, sprites = 0, walls = 0, planes = 0;
+    for (int y = 0; y < 120; ++y) {
+        for (int x = 0; x < 160; ++x) {
+            const int i = y * 160 + x;
+            // Each texel covers 20 by 10 pixels. Opaque walls alone extend
+            // their sprite depth limit above and below their projection.
+            const bool face = x >= 20 && y >= 20 && y < 100;
+            const bool hole = face && (x / 20) % 2 && ((y - 20) / 10) % 2;
+            CHECK(masked.pixels[i] == (hole ? back : opaque).pixels[i]);
+            CHECK(masked.depth[i] == (face && !hole ? opaque : back).depth[i]);
+            if (hole) {
+                ++holes;
+                sprites += back.depth[i] == 96;
+                walls += back.depth[i] == 128 && y >= 40 && y < 80;
+                planes += back.pixels[i] == vortex::packOpaqueRgb(213, 160, 40) ||
+                          back.pixels[i] == vortex::packOpaqueRgb(89, 128, 255);
+            }
+        }
+    }
+    CHECK(holes == 3200 && sprites == 400 && walls == 1200 && planes == 1600);
+    CHECK(preview.overlaps({64, 0}));
+    for (int i = 0; i < 12; ++i) preview.navigate(editor, 1, 0, .1);
+    CHECK(preview.camera.x <= 56.01);
+    editor.markSaved();
+    editor.importTexture(solid, 1);
+    CHECK(editor.dirty() && capture().pixels == opaque.pixels);
+    editor.undo();
+    CHECK(!editor.dirty() && capture().pixels == masked.pixels);
+    editor.redo();
+    CHECK(capture().pixels == opaque.pixels);
+    editor.undo();
+    const auto path = dir / "masked.velevel";
+    writeDocument(path, editor.document());
+    editor.reset(readDocument(path));
+    CHECK(capture().pixels == masked.pixels);
+    CHECK(editor.setPlanes({{4, {}}, {4, {}}, 64, SurfaceMode::Global}));
+    const auto shared = capture();
+    CHECK(shared.pixels[25 * 160 + 65] == opaque.pixels[25 * 160 + 65]);
+    CHECK(shared.pixels[35 * 160 + 65] == vortex::packOpaqueRgb(213, 160, 40));
+    CHECK(shared.pixels[55 * 160 + 65] == vortex::packOpaqueRgb(11, 22, 252));
+    CHECK(shared.pixels[45 * 160 + 65] == opaque.pixels[45 * 160 + 65]);
+
+    // The same image can keep its old black plane composite while supplying
+    // an unassociated wall color and mask during the second plane pass.
+    CHECK(editor.setPlanes({{1, {}}, {1, {}}, 64, SurfaceMode::Global}));
+    const auto both = capture();
+    CHECK(both.pixels[25 * 160 + 25] == opaque.pixels[25 * 160 + 25]);
+    CHECK(both.pixels[55 * 160 + 65] == vortex::packOpaqueRgb(11, 22, 252));
+    const auto& image = *editor.document().materials.at(1).image;
+    CHECK(image.indices[1] && !image.indices[9]);
+    CHECK(image.wallTexture().pixels[1].r == 250 && image.texture.pixels[1].r < 250);
+    CHECK(image.texture.pixels[27].r == 0);
+    CHECK(editor.document().materials.at(2).image->indices.empty());
+
+    // One regional draw must match the global staged draw, holes and sprite depth included.
+    CHECK(editor.createRegion({{-256, -256}, {256, -256}, {256, 256}, {-256, 256}}));
+    auto region = editor.document().regions.at(editor.selectedRegion());
+    auto settings = editor.document().planes;
+    settings.mode = SurfaceMode::Regions;
+    CHECK(editor.setPlanes(settings));
+    const auto revision = editor.regionRevision();
+    auto compare = [&](unsigned floor, unsigned ceiling, const Frame& reference) {
+        region.floor.material = floor;
+        region.ceiling.material = ceiling;
+        CHECK(editor.editRegion(region));
+        const auto frame = capture();
+        CHECK(frame.pixels == reference.pixels && frame.depth == reference.depth);
+        CHECK(preview.overlaps({64, 0}) && editor.regionRevision() == revision);
+    };
+    compare(1, 1, both);
+    compare(4, 4, shared);
+    compare(4, 5, masked);
+    editor.importTexture(solid, 1);
+    CHECK(capture().pixels == opaque.pixels && editor.regionRevision() == revision);
+    editor.undo();
+    CHECK(capture().pixels == masked.pixels);
 }
 
 void checkPlanes(SDL_Renderer* renderer, const fs::path& pattern, const fs::path& plain) {
@@ -174,7 +325,7 @@ void checkPlanes(SDL_Renderer* renderer, const fs::path& pattern, const fs::path
     CHECK(floor() == vortex::packOpaqueRgb(69, 74, 79) && ceiling() == vortex::packOpaqueRgb(41, 52, 69));
 
     // The sample ray hits the planes near (-180, -246), red at 64 units and yellow at 16.
-    LevelPlanes planes;
+    auto planes = globalPlanes();
     planes.floor.material = 1;
     CHECK(editor.setPlanes(planes) && editor.dirty());
     draw();
@@ -263,6 +414,8 @@ void render(SDL_Window* window, SDL_Renderer* renderer, const fs::path& pattern,
         renderFrame(renderer);
         CHECK(SDL_RenderPresent(renderer));
     };
+    editor.reset(); // Historical global-plane fixture.
+    CHECK(editor.setPlanes(globalPlanes()));
     editor.importTexture(pattern);
     // Look along +X, +Y and the diagonal, with both endpoint orders.
     for (double angle : {0., vortex::math::pi / 2, vortex::math::pi / 4}) {
@@ -365,7 +518,7 @@ void render(SDL_Window* window, SDL_Renderer* renderer, const fs::path& pattern,
     frame();
     const auto* inspector = ImGui::FindWindowByName("Inspector");
     click(top.x + 80 * scale, inspector->DC.CursorMaxPos.y - ImGui::GetFrameHeight() * .5f);
-    CHECK(editor.document().planes == LevelPlanes{});
+    CHECK(editor.document().planes == globalPlanes());
     click(top.x + 25 * scale, top.y + 113 * scale);
     io.AddInputCharactersUTF8("127");
     frame();
@@ -375,10 +528,10 @@ void render(SDL_Window* window, SDL_Renderer* renderer, const fs::path& pattern,
     frame();
     CHECK(editor.document().planes.floor.color.r == 127);
     editor.undo();
-    CHECK(editor.document().planes == LevelPlanes{});
+    CHECK(editor.document().planes == globalPlanes());
     editor.undo();
     CHECK(editor.document().planes.repeat == 32 && editor.document().planes.floor.material == 1);
-    CHECK(editor.setPlanes({}));
+    CHECK(editor.setPlanes(globalPlanes()));
     preview.active = false;
     auto missing = editor.document();
     missing.materials.at(1).image.reset();
@@ -413,6 +566,7 @@ int main(int, char**) try {
     SDL_Renderer* renderer;
     CHECK(SDL_CreateWindowAndRenderer("Material tests", 1024, 640,
           SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY, &window, &renderer));
+    checkGrille(renderer, dir.path);
     checkPlanes(renderer, pattern, plain);
     render(window, renderer, pattern, plain);
     SDL_DestroyRenderer(renderer);

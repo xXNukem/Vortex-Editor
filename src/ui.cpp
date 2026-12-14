@@ -7,7 +7,11 @@
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
 
+#ifdef VORTEX_EDITOR_GPU
+#include <vortex/gpu/presenter.h>
+#endif
 #include <algorithm>
+#include <string>
 
 bool createEditorWindow(SDL_Window** window, SDL_Renderer** renderer) {
     const SDL_DisplayID display = SDL_GetPrimaryDisplay();
@@ -22,7 +26,25 @@ bool createEditorWindow(SDL_Window** window, SDL_Renderer** renderer) {
     }
 
     const auto flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef VORTEX_EDITOR_GPU
+    *window = SDL_CreateWindow("Vortex Editor", width, height, flags);
+    if (!*window) return false;
+    *renderer = vortex::gpu::createPresenter(*window, SDL_GPU_SHADERFORMAT_MSL |
+        SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV);
+    if (*renderer) return true;
+    const std::string error = SDL_GetError();
+    SDL_Log("GPU presenter unavailable: %s", error.c_str());
+    *renderer = SDL_CreateRenderer(*window, nullptr);
+    if (!*renderer) {
+        SDL_DestroyWindow(*window);
+        *window = nullptr;
+        return false;
+    }
+    SDL_SetStringProperty(SDL_GetRendererProperties(*renderer), "editor.gpu.error", error.c_str());
+    return true;
+#else
     return SDL_CreateWindowAndRenderer("Vortex Editor", width, height, flags, window, renderer);
+#endif
 }
 
 void pollEvents(SDL_Window* window, Workspace& workspace) {
@@ -31,8 +53,10 @@ void pollEvents(SDL_Window* window, Workspace& workspace) {
     auto& preview = workspace.preview;
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_EVENT_RENDER_DEVICE_RESET && event.render.windowID == id) {
-            preview.texture.reset();
+            preview.resetGraphics();
             workspace.thumbnails.clear();
+            workspace.spriteThumbnails.clear();
+            workspace.spriteThumbnailRevision = 0;
         }
         if (preview.captured && event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == id) {
             preview.mouseDelta += event.motion.xrel;
@@ -65,8 +89,17 @@ bool initUI(SDL_Window* window, SDL_Renderer* renderer, Workspace& workspace, co
         return false;
     }
 
+    workspace.tools.editor.startAutomatic();
+    workspace.tools.setTool(WallTools::Tool::Wall);
     workspace.window = window;
     loadWorkspace(workspace);
+#ifdef VORTEX_EDITOR_GPU
+    if (const auto* api = vortex::gpu::presenterApi(renderer)) workspace.preview.gpuApi = api;
+    else workspace.preview.gpuError = SDL_GetStringProperty(SDL_GetRendererProperties(renderer),
+                                                            "editor.gpu.error", "GPU presenter unavailable");
+#else
+    workspace.preview.gpuError = "Built without Vortex GPU";
+#endif
     io.Fonts->AddFontDefaultVector();
     return true;
 }
@@ -93,8 +126,12 @@ void renderFrame(SDL_Renderer* renderer) {
 
 void shutdownUI(Workspace& workspace) {
     workspace.preview.release(workspace.window);
+    const auto requested = workspace.preview.requested;
+    workspace.preview.resetGraphics();
     workspace.preview = {};
+    workspace.preview.requested = requested;
     workspace.thumbnails.clear();
+    workspace.spriteThumbnails.clear();
     ImGuiIO& io = ImGui::GetIO();
     if (io.BackendRendererUserData) ImGui_ImplSDLRenderer3_Shutdown();
     if (io.BackendPlatformUserData) ImGui_ImplSDL3_Shutdown();

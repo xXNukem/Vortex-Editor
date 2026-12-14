@@ -24,22 +24,31 @@ void SDLCALL chosen(void* data, const char* const* files, int) {
     }
 }
 
-std::future<std::string> showDialog(SDL_Window* window, FileStage stage) {
+std::future<std::string> showDialog(SDL_Window* window, FileStage stage, bool sprite) {
     static constexpr SDL_DialogFileFilter filter{"Vortex Editor Level", "velevel"};
+    static constexpr SDL_DialogFileFilter png{"Sprite", "png"};
     static constexpr SDL_DialogFileFilter images{"Material texture", "png;bmp"};
     auto result = std::make_unique<std::promise<std::string>>();
     auto future = result->get_future();
     if (stage != FileStage::SavingAs)
         SDL_ShowOpenFileDialog(chosen, result.release(), window,
-                               stage == FileStage::Importing ? &images : &filter, 1, nullptr, false);
+                               stage == FileStage::Importing ? (sprite ? &png : &images) : &filter, 1, nullptr, false);
     else
         SDL_ShowSaveFileDialog(chosen, result.release(), window, &filter, 1, "Untitled.velevel");
     return future;
 }
 } // namespace
 
+void DocumentUI::importSprite(std::optional<std::uint16_t> replace) {
+    if (stage_ != FileStage::Idle) return;
+    sprite_ = true;
+    replace_ = replace;
+    stage_ = FileStage::Importing;
+}
+
 void DocumentUI::importTexture(std::optional<std::uint16_t> replace) {
     if (stage_ != FileStage::Idle) return;
+    sprite_ = false;
     replace_ = replace;
     stage_ = FileStage::Importing;
 }
@@ -48,7 +57,14 @@ void DocumentUI::request(FileAction action, WallTools& tools) {
     if (stage_ != FileStage::Idle || action == FileAction::None) return;
     // An OS close request may arrive during a valid Inspector edit or drag.
     tools.editor.commit();
-    tools.drag = WallTools::Part::None;
+    if (tools.drag != WallTools::Part::None) tools.cancel();
+    if (action == FileAction::Migrate) {
+        try {
+            migration_ = std::make_shared<LevelDocument>(migrateDocument(tools.editor.document()));
+            stage_ = FileStage::Migration;
+        } catch (const std::exception& e) { fail(e.what()); }
+        return;
+    }
     if (action == FileAction::Save || action == FileAction::SaveAs) {
         save(action == FileAction::Save ? path_ : fs::path{}, tools);
         return;
@@ -63,7 +79,8 @@ void DocumentUI::proceed(WallTools& tools) {
     switch (std::exchange(pending_, FileAction::None)) {
     case FileAction::New:
         tools.cancel();
-        tools.editor.reset();
+        tools.editor.startAutomatic();
+        tools.setTool(WallTools::Tool::Wall);
         path_.clear();
         break;
     case FileAction::Open: stage_ = FileStage::Opening; break;
@@ -74,18 +91,22 @@ void DocumentUI::proceed(WallTools& tools) {
 
 void DocumentUI::respond(FileChoice choice, WallTools& tools) {
     if (choice == FileChoice::Cancel) {
+        migration_.reset();
         pending_ = FileAction::None;
         stage_ = FileStage::Idle;
+    } else if (stage_ == FileStage::Migration) {
+        if (choice == FileChoice::Save) stage_ = FileStage::SavingAs;
     } else if (stage_ == FileStage::Confirm) {
         if (choice == FileChoice::Save) save(path_, tools);
         else proceed(tools);
-    } else if (stage_ == FileStage::Overwrite && choice == FileChoice::Save) {
+    } else if ((stage_ == FileStage::Overwrite || stage_ == FileStage::Upgrade) && choice == FileChoice::Save) {
         save(std::move(overwrite_), tools);
     }
 }
 
 void DocumentUI::fail(std::string message) {
     pending_ = FileAction::None;
+    migration_.reset();
     error_ = std::move(message);
     stage_ = FileStage::Error;
 }
@@ -96,13 +117,19 @@ void DocumentUI::save(fs::path path, WallTools& tools) {
         return;
     }
     try {
-        writeDocument(path, tools.editor.document());
+        const auto& level = tools.editor.document();
+        if (!level.automatic && saveVersion(level) != level.legacyVersion && stage_ != FileStage::Upgrade) {
+            overwrite_ = std::move(path);
+            stage_ = FileStage::Upgrade;
+            return;
+        }
+        saveDocument(path, tools.editor);
     } catch (const std::exception& e) {
         fail(std::string("Save failed. ") + e.what());
         return;
     }
     path_ = std::move(path);
-    tools.editor.markSaved();
+    tools.editor.markSaved(saveVersion(tools.editor.document()));
     proceed(tools);
 }
 
@@ -110,19 +137,20 @@ void DocumentUI::fileChosen(fs::path path, WallTools& tools) {
     if (path.empty()) return respond(FileChoice::Cancel, tools);
     try {
         if (stage_ == FileStage::Importing) {
-            tools.editor.importTexture(path, replace_);
+            if (sprite_) tools.editor.importSprite(path, replace_);
+            else tools.editor.importTexture(path, replace_);
             stage_ = FileStage::Idle;
         } else if (stage_ == FileStage::Opening) {
-            auto level = readDocument(path);
+            openDocument(path, tools.editor);
+            tools.setTool(WallTools::Tool::Select);
             tools.cancel();
-            tools.editor.reset(std::move(level));
             path_ = std::move(path);
             stage_ = FileStage::Idle;
         } else if (stage_ == FileStage::SavingAs) {
             // Adding a suffix can change the target after SDL's overwrite check.
             if (!path.has_extension()) {
                 path += ".velevel";
-                if (fs::exists(path)) {
+                if (!migration_ && fs::exists(path)) {
                     overwrite_ = std::move(path);
                     stage_ = FileStage::Overwrite;
                     return;
@@ -130,7 +158,15 @@ void DocumentUI::fileChosen(fs::path path, WallTools& tools) {
             }
             if (SDL_strcasecmp(path.extension().u8string().c_str(), ".velevel") != 0)
                 return fail("Please save with the .velevel extension.");
-            save(std::move(path), tools);
+            if (migration_) {
+                writeMigrationCopy(path, *migration_);
+                tools.editor.reset(*migration_);
+                migration_.reset();
+                tools.cancel();
+                tools.setTool(WallTools::Tool::Select);
+                path_ = std::move(path);
+                stage_ = FileStage::Idle;
+            } else save(std::move(path), tools);
         }
     } catch (const std::exception& e) {
         fail(std::string(stage_ == FileStage::Importing ? "Import failed. " :
@@ -153,7 +189,7 @@ void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
     if (stage_ == FileStage::Opening || stage_ == FileStage::Importing || stage_ == FileStage::SavingAs) {
         ImGui::TextUnformatted("Waiting for the file dialog...");
         try {
-            if (!dialog_.valid()) dialog_ = showDialog(window, stage_);
+            if (!dialog_.valid()) dialog_ = showDialog(window, stage_, sprite_);
             if (dialog_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
                 fileChosen(fs::u8path(dialog_.get()), tools);
         } catch (const std::exception& e) {
@@ -162,12 +198,23 @@ void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
     } else {
         const bool error = stage_ == FileStage::Error;
         const bool confirm = stage_ == FileStage::Confirm;
+        const bool migrate = stage_ == FileStage::Migration;
+        const bool upgrade = stage_ == FileStage::Upgrade;
         if (error) ImGui::TextUnformatted(error_.c_str());
+        else if (migrate) {
+            const auto& level = tools.editor.document();
+            ImGui::TextWrapped("Create and open a new v6 copy of %s?", name.c_str());
+            ImGui::Text("%zu walls and %zu contours become %zu edges and %zu bounded faces.",
+                        level.walls.size(), level.regions.size(), migration_->automatic->network->edges.size(),
+                        migration_->automatic->faces.size());
+            ImGui::TextWrapped("Closed loops gain surfaces. Existing contours supply finishes and may split walls. "
+                               "The exterior loses global planes. The original stays unchanged.");
+        } else if (upgrade) ImGui::TextWrapped("These edits require legacy v5. Save as v5 with the historical geometry?");
         else if (confirm) ImGui::Text("Save changes to %s?", name.c_str());
         else ImGui::Text("Replace %s?", overwrite_.filename().u8string().c_str());
         ImGui::Spacing();
         if (!error) {
-            if (ImGui::Button(confirm ? "Save" : "Replace")) respond(FileChoice::Save, tools);
+            if (ImGui::Button(migrate ? "Choose new file..." : upgrade ? "Save v5" : confirm ? "Save" : "Replace")) respond(FileChoice::Save, tools);
             ImGui::SameLine();
             if (confirm) {
                 if (ImGui::Button("Don't Save")) respond(FileChoice::Discard, tools);

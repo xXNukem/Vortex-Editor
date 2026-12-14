@@ -4,10 +4,13 @@
 #include <SDL3/SDL_rect.h>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <vortex/core/geometry/polygon.h>
+#include <vortex/core/geometry/segment.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 void Viewport2D::setCanvas(Point midpoint, double uiScale) {
     midpoint_ = midpoint;
@@ -140,18 +143,40 @@ Point2D WallTools::snapped(Point2D point) const {
     return {std::round(point.x / interval) * interval, std::round(point.y / interval) * interval};
 }
 
+bool WallTools::apply(const authoring::Operation& operation) {
+    floorFrom = ceilingFrom = 0;
+    return editor.author(operation, &issue);
+}
+
+EdgeId WallTools::selectedEdge() const {
+    const auto selected = editor.selection();
+    if (selected.kind == authoring::Kind::Edge) return selected.id;
+    if (selected.kind == authoring::Kind::Wall)
+        for (const auto& entry : editor.document().automatic->vertical->panels)
+            if (entry.second.id == selected.id) return entry.first;
+    return 0;
+}
+
 void WallTools::cancel() {
+    issue = {};
+    contact = 0;
     first.reset();
+    outline.clear();
+    editor.clearRegionError();
     drag = Part::None;
     editor.cancel();
 }
 
 void WallTools::setTool(Tool next) {
-    if (tool == next) return;
+    if (tool == next || (next == Tool::Region && editor.document().automatic)) return;
     editor.commit();
     cancel();
     tool = next;
-    if (tool == Tool::Wall) editor.select(0);
+    if (tool == Tool::Wall || tool == Tool::Sprite || tool == Tool::Region) editor.select(0);
+}
+
+void WallTools::finishRegion() {
+    if (tool == Tool::Region && editor.createRegion(outline)) setTool(Tool::Select);
 }
 
 namespace {
@@ -182,8 +207,9 @@ void toolbar(WallTools& tools, Preview3D& preview, ImVec2 size) {
     const float font = ImGui::GetFontSize();
     const float pad = style.FramePadding.x;
     const auto top = ImGui::GetCursorScreenPos();
-    const bool wrap = size.x < (preview.active ? 24 : 31) * font && size.y > 5 * ImGui::GetFrameHeight();
-    const float height = (wrap ? 2 : 1) * ImGui::GetFrameHeightWithSpacing();
+    const bool wrap = size.x < (preview.active ? 24 : 42) * font && size.y > 5 * ImGui::GetFrameHeight();
+    const bool narrow = wrap && !preview.active && size.x < 29 * font;
+    const float height = (narrow ? 3 : wrap ? 2 : 1) * ImGui::GetFrameHeightWithSpacing();
     auto* list = ImGui::GetWindowDrawList();
     list->AddRectFilled(top, {top.x + size.x, top.y + height}, ImGui::GetColorU32(ImGuiCol_MenuBarBg));
     ImGui::SetCursorScreenPos({top.x + pad, top.y + style.ItemSpacing.y * 0.5f});
@@ -219,16 +245,25 @@ void toolbar(WallTools& tools, Preview3D& preview, ImVec2 size) {
         return;
     }
     if (button("Select", tools.tool == Tool::Select)) tools.setTool(Tool::Select);
-    ImGui::SetItemTooltip("Select or move walls (V)");
+    ImGui::SetItemTooltip("%s", tools.editor.document().automatic ?
+        "Select (V). Shift for faces, Alt for edges. Drag shared vertices." :
+        "Select or move items (V). Shift-click to target regions only.");
     ImGui::SameLine();
     if (button("Wall", tools.tool == Tool::Wall)) tools.setTool(Tool::Wall);
     ImGui::SetItemTooltip("Click two endpoints to create a wall (W)");
-    const bool narrow = wrap && size.x < 20 * font;
     if (narrow) ImGui::SetCursorPosX(pad);
     else ImGui::SameLine();
     if (button("Camera", tools.tool == Tool::Camera)) tools.setTool(Tool::Camera);
     ImGui::SetItemTooltip("Place camera (C). Click to position, drag to aim, Esc to cancel.");
-    if (wrap && !narrow) ImGui::SetCursorPosX(pad);
+    ImGui::SameLine();
+    if (button("Sprite", tools.tool == Tool::Sprite)) tools.setTool(Tool::Sprite);
+    ImGui::SetItemTooltip("Place the active sprite (S). Esc returns to Select.");
+    if (!tools.editor.document().automatic) {
+        ImGui::SameLine();
+        if (button("Region", tools.tool == Tool::Region)) tools.setTool(Tool::Region);
+        ImGui::SetItemTooltip("Draw a region (R). Click the first vertex or press Enter to finish.");
+    }
+    if (wrap) ImGui::SetCursorPosX(pad);
     else ImGui::SameLine();
     ImGui::Checkbox("Snap", &tools.snap);
     ImGui::SetItemTooltip("Snap to grid (G)");
@@ -259,8 +294,54 @@ bool clipLine(ImVec2 min, ImVec2 max, ImVec2& a, ImVec2& b) {
     return SDL_GetRectAndLineIntersectionFloat(&bounds, &a.x, &a.y, &b.x, &b.y);
 }
 
+struct Target {
+    Point2D query, display;
+    VertexId vertex = 0;
+    EdgeId edge = 0;
+};
+
+// Screen distances choose a target. Pass the unprojected query to Core.
+Target targetAt(const Viewport2D& view, const WallTools& tools, ImVec2 mouse, bool drawing) {
+    const auto raw = view.screenToWorld({mouse.x, mouse.y});
+    const auto grid = drawing ? tools.snapped(raw) : raw;
+    Target result{grid,grid};
+    const auto& drawingData = tools.editor.document().automatic;
+    if (!drawingData) return result;
+    const auto& net = *drawingData->network;
+    const float ui = ImGui::GetStyle().FontScaleMain;
+    const auto distance = [&](Point2D p) {
+        const auto v = screen(view,p);
+        return std::hypot(v.x-mouse.x, v.y-mouse.y);
+    };
+    float radius = 8*ui;
+    if (drawing || !ImGui::GetIO().KeyAlt) {
+        for (const auto& [id,p] : net.vertices) {
+            const float d = distance(p);
+            if (d <= radius) {
+                radius = d;
+                result = {p,p,id};
+            }
+        }
+        if (result.vertex) return result;
+    }
+    radius = 6*ui;
+    for (auto e : net.edges) {
+        const auto a = net.vertices.at(e.a), b = net.vertices.at(e.b);
+        const auto d = distance(vortex::closestSegmentPoint(a,b,raw));
+        if (d > radius) continue;
+        radius = d;
+        const auto projected = vortex::closestSegmentPoint(a,b,grid);
+        const bool onGrid = projected.x == grid.x && projected.y == grid.y;
+        result = {onGrid ? grid : raw, onGrid ? grid : vortex::closestSegmentPoint(a,b,raw), 0, e.id};
+    }
+    return result;
+}
+
 // Pick in ImGui coordinates. End handles outrank bodies, including at a crossing.
-void pick(const Viewport2D& view, WallTools& tools, ImVec2 mouse) {
+void pick(const Viewport2D& view, WallTools& tools, ImVec2 mouse, Preview3D& preview) {
+    const auto& automatic = tools.editor.document().automatic;
+    tools.issue = {};
+    const auto target = targetAt(view, tools, mouse, false);
     const float ui = ImGui::GetStyle().FontScaleMain;
     float handle = 8 * ui, body = 5 * ui;
     WallId id = 0;
@@ -286,18 +367,105 @@ void pick(const Viewport2D& view, WallTools& tools, ImVec2 mouse) {
             part = Part::Body;
         }
     }
-    tools.editor.select(id);
-    tools.drag = part;
+    // Wall endpoints first, then the closest sprite marker, then wall bodies.
+    if (!target.vertex && part != Part::A && part != Part::B) {
+        float nearest = 14 * ui;
+        for (const auto& [key, sprite] : tools.editor.document().sprites) {
+            const float d = distance(screen(view, sprite.position));
+            if (d <= nearest) {
+                nearest = d;
+                id = key;
+                part = Part::Sprite;
+            }
+        }
+    }
     tools.grab = view.screenToWorld({mouse.x, mouse.y});
+    auto& editor = tools.editor;
+    if (automatic) {
+        using authoring::Kind;
+        const auto face = editor.regionAt(tools.grab);
+        const auto& io = ImGui::GetIO();
+        const auto& panels = automatic->vertical->panels;
+        const bool camera = distance(screen(view, {preview.camera.x,preview.camera.y})) <= 7*ui;
+        if (io.KeyShift || (!target.vertex && !target.edge && part != Part::Sprite && !camera))
+            editor.pick({face ? Kind::Face : Kind::None,face});
+        else if (target.vertex) {
+            editor.pick({Kind::Vertex,target.vertex});
+            tools.moving = target.display;
+            tools.drag = Part::Shared;
+        } else if (part == Part::Sprite && !(target.edge && io.KeyAlt)) {
+            editor.selectSprite(id);
+            tools.drag = part;
+        } else if (target.edge) {
+            const auto panel = panels.find(target.edge);
+            if (!io.KeyAlt && panel != panels.end() && panel->second.active)
+                editor.pick({Kind::Wall,panel->second.id});
+            else editor.pick({Kind::Edge,target.edge});
+        } else {
+            editor.select(0);
+            tools.setTool(Tool::Camera);
+        }
+        return;
+    }
+    if (part == Part::None || ImGui::GetIO().KeyShift) {
+        part = Part::None;
+        if (const auto current = editor.selectedRegion()) {
+            const auto& points = editor.document().regions.at(current).contour;
+            float radius = 8 * ui;
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const auto d = distance(screen(view, points[i]));
+                if (d <= radius) {
+                    radius = d;
+                    tools.vertex = i;
+                    part = Part::Vertex;
+                }
+            }
+        }
+        if (part != Part::Vertex) {
+            editor.selectRegion(editor.regionAt(tools.grab));
+            if (editor.selectedRegion()) part = Part::Region;
+        }
+    } else if (part == Part::Sprite) editor.selectSprite(id);
+    else editor.select(id);
+    tools.drag = part;
 }
 
-void editCanvas(const Viewport2D& view, WallTools& tools, bool hovered) {
+bool nearStart(const Viewport2D& view, const WallTools& tools, ImVec2 mouse) {
+    if (tools.outline.size() < 3) return false;
+    const auto first = tools.outline.front();
+    const auto p = screen(view, first);
+    const auto target = tools.snapped(view.screenToWorld({mouse.x, mouse.y}));
+    return (target.x == first.x && target.y == first.y) ||
+           std::hypot(p.x - mouse.x, p.y - mouse.y) <= 7 * ImGui::GetStyle().FontScaleMain;
+}
+
+void editCanvas(const Viewport2D& view, WallTools& tools, Preview3D& preview, bool hovered) {
     auto& editor = tools.editor;
     const auto mouse = ImGui::GetMousePos();
     if (hovered && ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         const auto world = view.screenToWorld({mouse.x, mouse.y});
         if (tools.tool == Tool::Select) {
-            pick(view, tools, mouse);
+            pick(view, tools, mouse, preview);
+        } else if (tools.tool == Tool::Region) {
+            if (nearStart(view, tools, mouse)) tools.finishRegion();
+            else {
+                editor.clearRegionError();
+                tools.outline.push_back(tools.snapped(world));
+            }
+        } else if (tools.tool == Tool::Sprite) {
+            editor.createSprite(tools.snapped(world));
+        } else if (editor.document().automatic) {
+            const auto target = targetAt(view,tools,mouse,true);
+            if (!tools.first) {
+                tools.issue = {};
+                tools.first = target.display;
+                tools.firstQuery = target.query;
+                tools.contact = target.edge;
+            } else if (tools.apply(authoring::Add{tools.firstQuery, target.query, editor.activeMaterial.value_or(0),
+                                                  tools.contact, target.edge})) {
+                tools.first.reset();
+                tools.contact = 0;
+            }
         } else if (!tools.first) {
             tools.first = tools.snapped(world);
         } else if (editor.create(*tools.first, tools.snapped(world))) {
@@ -313,20 +481,59 @@ void editCanvas(const Viewport2D& view, WallTools& tools, bool hovered) {
     const auto drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
     if (drag.x == 0 && drag.y == 0) {
         editor.cancel();
+        tools.outline.clear();
         if (released) tools.drag = Part::None;
         return;
     }
     const auto world = view.screenToWorld({mouse.x, mouse.y});
-    const auto& wall = *editor.selected();
-    // Always use the original wall and grab position, never a rounded preview.
+    // Always use the original object and grab position, never a rounded preview.
     const Point2D delta{world.x - tools.grab.x, world.y - tools.grab.y};
     auto moved = [&](Point2D p) { return tools.snapped({p.x + delta.x, p.y + delta.y}); };
-    if (tools.drag == Part::A) editor.preview(moved(wall.a), wall.b);
-    if (tools.drag == Part::B) editor.preview(wall.a, moved(wall.b));
-    if (tools.drag == Part::Body) {
-        const auto shift = tools.snapped(delta);
-        editor.preview({wall.a.x + shift.x, wall.a.y + shift.y},
-                       {wall.b.x + shift.x, wall.b.y + shift.y});
+    if (tools.drag == Part::Shared) {
+        const auto selected = editor.selection();
+        if (selected.kind != authoring::Kind::Vertex) return tools.cancel();
+        tools.moving = moved(editor.document().automatic->network->vertices.at(selected.id));
+        if (released) {
+            tools.apply(authoring::Move{selected.id,tools.moving});
+            tools.drag = Part::None;
+        }
+        return;
+    }
+    if (tools.drag == Part::Region || tools.drag == Part::Vertex) {
+        const auto id = editor.selectedRegion();
+        if (!id) return tools.cancel();
+        const auto& region = editor.document().regions.at(id);
+        tools.outline = region.contour;
+        if (tools.drag == Part::Vertex) {
+            auto& point = tools.outline[tools.vertex];
+            point = moved(point);
+        } else {
+            const auto shift = tools.snapped(delta);
+            for (auto& point : tools.outline) {
+                point.x += shift.x;
+                point.y += shift.y;
+            }
+        }
+        if (released) {
+            editor.editRegion({std::move(tools.outline), region.floor, region.ceiling});
+            tools.outline.clear();
+            tools.drag = Part::None;
+        }
+        return;
+    }
+    if (tools.drag == Part::Sprite) {
+        auto sprite = *editor.selectedSprite();
+        sprite.position = moved(sprite.position);
+        editor.previewSprite(sprite);
+    } else {
+        const auto& wall = *editor.selected();
+        if (tools.drag == Part::A) editor.preview(moved(wall.a), wall.b);
+        if (tools.drag == Part::B) editor.preview(wall.a, moved(wall.b));
+        if (tools.drag == Part::Body) {
+            const auto shift = tools.snapped(delta);
+            editor.preview({wall.a.x + shift.x, wall.a.y + shift.y},
+                           {wall.b.x + shift.x, wall.b.y + shift.y});
+        }
     }
     if (released) {
         editor.commit();
@@ -394,9 +601,112 @@ vortex::CameraPose placeCamera(const Viewport2D& view, WallTools& tools, Preview
     return preview.camera;
 }
 
+void drawSprites(const Viewport2D& view, const WallTools& tools, const Thumbnails& icons, bool hovered) {
+    auto* list = ImGui::GetWindowDrawList();
+    const float ui = ImGui::GetStyle().FontScaleMain;
+    const float radius = 14 * ui;
+    auto marker = [&](const SpriteObject& sprite, bool selected, bool ghost) {
+        const auto p = screen(view, sprite.position);
+        const ImVec2 min{p.x - radius, p.y - radius}, max{p.x + radius, p.y + radius};
+        if (!ImGui::IsRectVisible(min, max)) return;
+        const auto icon = icons.find(sprite.resource);
+        auto* image = icon == icons.end() ? nullptr : icon->second.texture.get();
+        const auto color = ghost ? IM_COL32(103, 205, 244, 255) :
+                           selected ? ImGui::GetColorU32(ImGuiCol_CheckMark) : IM_COL32(176, 191, 212, 180);
+        list->AddRectFilled(min, max, IM_COL32(14, 19, 28, 155), 3 * ui);
+        if (image) {
+            const float scale = (radius - ui) / std::max(image->w, image->h);
+            const float w = scale * image->w, h = scale * image->h;
+            const float u = sprite.flipX ? 1.f : 0.f, v = sprite.flipY ? 1.f : 0.f;
+            list->AddImage(reinterpret_cast<ImTextureID>(image), {p.x - w, p.y - h}, {p.x + w, p.y + h},
+                           {u, v}, {1 - u, 1 - v}, IM_COL32(255, 255, 255, ghost ? 160 : 255));
+        } else {
+            list->AddLine(min, max, IM_COL32(255, 123, 92, 255), 2 * ui);
+            list->AddLine({min.x, max.y}, {max.x, min.y}, IM_COL32(255, 123, 92, 255), 2 * ui);
+        }
+        list->AddRect(min, max, color, 3 * ui, selected ? 2 * ui : ui);
+        list->AddCircleFilled(p, 2 * ui, color);
+    };
+    const auto* current = tools.editor.currentSprite();
+    for (const auto& [id, sprite] : tools.editor.document().sprites)
+        if (!current || current->id != id) marker(sprite, false, false);
+    if (current) marker(*current, true, false);
+    if (tools.tool == Tool::Sprite && hovered) {
+        const auto mouse = ImGui::GetMousePos();
+        if (tools.editor.activeSprite)
+            marker({0, *tools.editor.activeSprite, tools.snapped(view.screenToWorld({mouse.x, mouse.y}))}, false, true);
+        else ImGui::SetTooltip("Import or select a sprite in Resources");
+    }
+}
+
+void drawRegions(const Viewport2D& view, const WallTools& tools, ImVec2 min, ImVec2 max, bool hovered) {
+    auto* list = ImGui::GetWindowDrawList();
+    const auto& editor = tools.editor;
+    const auto ui = ImGui::GetStyle().FontScaleMain;
+    const bool drawing = tools.tool == Tool::Region;
+    const bool invalid = !editor.regionError().empty();
+    const auto error = IM_COL32(255, 119, 96, 255);
+    const auto accent = IM_COL32(111, 226, 190, 255);
+    auto handle = [&](ImVec2 p, ImU32 color, float r) {
+        if (p.x >= min.x && p.x < max.x && p.y >= min.y && p.y < max.y)
+            list->AddRectFilled({p.x - r * ui, p.y - r * ui}, {p.x + r * ui, p.y + r * ui}, color);
+    };
+    auto line = [&](ImVec2 a, ImVec2 b, ImU32 color, float weight) {
+        if (clipLine(min, max, a, b)) list->AddLine(a, b, color, weight * ui);
+    };
+    std::vector<ImVec2> points;
+    for (const auto& [id, region] : editor.document().regions) {
+        const bool selected = id == editor.selectedRegion();
+        const auto color = selected ? (invalid ? error : accent) : IM_COL32(104, 170, 214, 215);
+        const auto& ring = region.contour;
+        const auto bounds = vortex::polygonBounds(ring.size(), [&](auto i) { return ring[i]; });
+        if (!ImGui::IsRectVisible(screen(view, {bounds.low.x, bounds.high.y}),
+                                  screen(view, {bounds.high.x, bounds.low.y}))) continue;
+        points.clear();
+        for (auto vertex : ring) points.push_back(screen(view, vertex));
+        // ImGui wants clockwise screen coordinates. World Y points up.
+        if (bounds.area2 > 0) std::reverse(points.begin(), points.end());
+        // An antialiased ImGui fill reserves two indices' worth of vertices per point.
+        if (points.size() <= std::numeric_limits<ImDrawIdx>::max() / 2 &&
+            std::all_of(points.begin(), points.end(), [](ImVec2 p) {
+                return std::isfinite(p.x) && std::isfinite(p.y);
+            })) {
+            list->AddConcavePolyFilled(points.data(), int(points.size()),
+                selected ? IM_COL32(72, 196, 159, 54) : IM_COL32(91, 158, 219, 31));
+        }
+        auto previous = points.back();
+        for (auto point : points) {
+            line(previous, point, color, selected ? 3 : 1.5f);
+            if (selected) handle(point, color, 5);
+            previous = point;
+        }
+    }
+    const auto& draft = tools.outline;
+    const auto color = invalid ? error : IM_COL32(255, 205, 112, 255);
+    for (std::size_t i = 0; i < draft.size(); ++i) {
+        const auto p = screen(view, draft[i]);
+        if (i || !drawing) line(screen(view, draft[i ? i - 1 : draft.size() - 1]), p, color, 2);
+        handle(p, color, i ? 4 : 6);
+    }
+    if (drawing && hovered) {
+        const auto mouse = ImGui::GetMousePos();
+        const bool closing = nearStart(view, tools, mouse);
+        const auto p = screen(view, closing ? draft.front() : tools.snapped(view.screenToWorld({mouse.x, mouse.y})));
+        if (!draft.empty()) line(screen(view, draft.back()), p, color, 2);
+        handle(p, closing ? accent : color, closing ? 7 : 4);
+    }
+    if (invalid || drawing) {
+        const auto* text = invalid ? editor.regionError().c_str() : "Click to add   Enter to close   Backspace to undo point   Esc to cancel";
+        const float width = std::max(1.f, max.x - min.x - 24 * ui);
+        const auto size = ImGui::CalcTextSize(text, nullptr, false, width);
+        const ImVec2 pos{min.x + 12 * ui, min.y + 10 * ui};
+        list->AddRectFilled(min, {max.x, pos.y + size.y + 8 * ui}, IM_COL32(14, 19, 28, 230));
+        list->AddText(nullptr, 0, pos, color, text, nullptr, width);
+    }
+}
+
 void drawWalls(const Viewport2D& view, const WallTools& tools, ImVec2 min, ImVec2 max, bool hovered) {
     auto* list = ImGui::GetWindowDrawList();
-    list->PushClipRect(min, max, true);
     const float ui = ImGui::GetStyle().FontScaleMain;
     const auto selected = ImGui::GetColorU32(ImGuiCol_CheckMark);
     const auto preview = IM_COL32(103, 205, 244, 255);
@@ -412,6 +722,43 @@ void drawWalls(const Viewport2D& view, const WallTools& tools, ImVec2 min, ImVec
             list->AddLine(p, q, color, (handles ? 3 : 2) * ui);
         if (handles) { handle(start, color); handle(end, color); }
     };
+    if (const auto& drawing = tools.editor.document().automatic) {
+        const auto& net = *drawing->network;
+        const auto pick = tools.editor.selection();
+        const auto focus = tools.selectedEdge();
+        using authoring::Kind;
+        const auto point = [&](VertexId id) {
+            return tools.drag == Part::Shared && pick.id == id ? tools.moving : net.vertices.at(id);
+        };
+        for (std::size_t i = 0; i < net.edges.size(); ++i) {
+            const auto e = net.edges[i];
+            const auto panel = drawing->vertical->panels.find(e.id);
+            const bool solid = panel != drawing->vertical->panels.end() && panel->second.active;
+            auto p = screen(view, point(e.a)), q = screen(view, point(e.b));
+            if (!clipLine(min,max,p,q)) continue;
+            const auto sides = net.topology.sides[i];
+            const bool face = pick.kind == Kind::Face &&
+                (net.faceIds[sides.left] == pick.id || net.faceIds[sides.right] == pick.id);
+            if (sides.left != sides.right)
+                list->AddLine(p,q,face ? IM_COL32(92,231,173,205) : IM_COL32(75,158,224,85), 8*ui);
+            const bool highlight = focus == e.id ||
+                (pick.kind == Kind::Vertex && (pick.id == e.a || pick.id == e.b));
+            if (solid) list->AddLine(p,q, highlight ? selected : IM_COL32(221,227,236,255), (highlight ? 3 : 2)*ui);
+            else {
+                const auto length = std::hypot(q.x-p.x,q.y-p.y);
+                for (float d = 0; d < length; d += 10*ui) {
+                    const auto at = [&](float t) {
+                        return ImVec2{p.x+(q.x-p.x)*t/length, p.y+(q.y-p.y)*t/length};
+                    };
+                    list->AddLine(at(d),at(std::min(length,d+5*ui)),
+                                  highlight ? selected : IM_COL32(255,194,91,255), 2*ui);
+                }
+            }
+        }
+        for (const auto& [id,p] : net.vertices)
+            handle(screen(view, point(id)), pick.kind == Kind::Vertex && pick.id == id ?
+                   selected : IM_COL32(168,195,215,255));
+    }
     const auto* current = tools.editor.current();
     for (const auto& [id, wall] : tools.editor.walls()) {
         if (current && current->id == id) continue;
@@ -423,18 +770,21 @@ void drawWalls(const Viewport2D& view, const WallTools& tools, ImVec2 min, ImVec
     }
     if (tools.tool == Tool::Wall && hovered) {
         const auto mouse = ImGui::GetMousePos();
-        const auto target = tools.snapped(view.screenToWorld({mouse.x, mouse.y}));
-        if (tools.first) segment(*tools.first, target, preview, true);
-        else handle(screen(view, target), preview);
+        const auto target = targetAt(view, tools, mouse, true);
+        if (tools.first) segment(*tools.first, target.display, preview, true);
+        else handle(screen(view, target.display), preview);
+        if (target.vertex || target.edge)
+            list->AddCircle(screen(view,target.display), 8*ui, selected, 0, 2*ui);
     }
-    list->PopClipRect();
 }
 } // namespace
 
-void drawViewport(Viewport2D& view, WallTools& tools, Preview3D& preview, SDL_Window* window, bool allowInput) {
+void drawViewport(Viewport2D& view, WallTools& tools, Preview3D& preview, SDL_Window* window,
+                  bool allowInput, const Thumbnails& icons) {
     const auto available = ImGui::GetContentRegionAvail();
     if (available.y > 3 * ImGui::GetFrameHeight()) toolbar(tools, preview, available);
     if (preview.active) {
+        if (tools.drag != Part::None) tools.cancel();
         if (tools.tool == Tool::Camera) tools.first.reset();
         return drawPreview(preview, tools.editor, window, allowInput);
     }
@@ -466,15 +816,28 @@ void drawViewport(Viewport2D& view, WallTools& tools, Preview3D& preview, SDL_Wi
             view.zoomAt({io.MousePos.x, io.MousePos.y}, io.MouseWheel);
     }
     const bool placing = tools.tool == Tool::Camera;
-    if (!placing) editCanvas(view, tools, hovered);
+    if (!placing) editCanvas(view, tools, preview, hovered && allowInput);
     preview.syncGeometry(tools.editor);
     const auto camera = placing ? placeCamera(view, tools, preview, hovered && allowInput) : preview.camera;
     drawGrid(view, min, max);
     auto* list = ImGui::GetWindowDrawList();
     list->PushClipRect(min, max, true);
+    if (!tools.editor.document().automatic) drawRegions(view, tools, min, max, hovered && allowInput);
     cameraMarker(view, camera, preview.overlaps({camera.x, camera.y}), placing && tools.first.has_value());
-    list->PopClipRect();
     drawWalls(view, tools, min, max, hovered);
+    drawSprites(view, tools, icons, hovered && allowInput);
+    using Error = authoring::Error;
+    const auto error = tools.issue.reason;
+    if (error != Error::None && error != Error::Merge) {
+        const char* message = error == Error::Ambiguous ? "Cannot prove face continuity. Try a smaller edit." :
+            error == Error::Coincidence ? "Overlapping finishes. Select the existing edge to change it." :
+            error == Error::Geometry ? "Invalid endpoints or contact. Adjust the target or press Esc." :
+            error == Error::Exhausted ? "No more identifiers or geometry capacity." :
+            "Edit rejected. Check the boundary and its references.";
+        list->AddRectFilled(min, {max.x, min.y+row}, IM_COL32(45,28,25,240));
+        list->AddText({min.x+8,min.y+3},IM_COL32(255,179,128,255),message);
+    }
+    list->PopClipRect();
     if (barHeight > 0)
         statusBar(view, {min.x, max.y}, {max.x, max.y + barHeight}, hovered, compact);
 }

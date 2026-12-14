@@ -7,6 +7,10 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 
+#ifdef VORTEX_EDITOR_GPU
+#include <vortex/gpu/presenter.h>
+#endif
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -198,6 +202,8 @@ void checkWorkspace(SDL_Window* window, SDL_Renderer* renderer) {
         renderFrame(renderer);
         CHECK(SDL_RenderPresent(renderer));
     };
+    editor.reset(); // Historical wall selection fixture.
+    workspace.tools.setTool(WallTools::Tool::Select);
     room(editor);
     editor.markSaved();
     editor.eraseSelected();
@@ -286,6 +292,8 @@ void checkWorkspace(SDL_Window* window, SDL_Renderer* renderer) {
     frame();
     click(23);
     CHECK(!preview.active);
+    editor.reset(); // Historical wall selection fixture.
+    workspace.tools.setTool(WallTools::Tool::Select);
     room(editor);
     editor.markSaved();
     editor.eraseSelected();
@@ -385,10 +393,100 @@ void checkWorkspace(SDL_Window* window, SDL_Renderer* renderer) {
     shutdownUI(workspace);
     CHECK(!preview.texture && preview.pixels.empty() && !preview.captured);
 }
+#ifdef VORTEX_EDITOR_GPU
+int gpuPreview() {
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    CHECK(createEditorWindow(&window, &renderer));
+    const auto* api = vortex::gpu::presenterApi(renderer);
+    Workspace workspace;
+    CHECK(initUI(window, renderer, workspace, nullptr));
+    auto& preview = workspace.preview;
+    auto& editor = workspace.tools.editor;
+    room(editor);
+    editor.markSaved();
+    const auto drawing = editor.document().automatic;
+    const auto revision = editor.regionRevision();
+    CHECK(preview.place({-192,-192,0}));
+    CHECK(preview.update(editor, renderer, 160, 120));
+    if (api) {
+        CHECK(preview.usingGpu && preview.gpuError.empty() && preview.pixels.empty());
+        CHECK(SDL_GetPointerProperty(SDL_GetTextureProperties(preview.texture.get()),
+                                     SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, nullptr));
+        const auto sample = [&] {
+            const SDL_FRect dst{0,0,160,120};
+            CHECK(SDL_RenderTexture(renderer, preview.texture.get(), nullptr, &dst));
+            const SDL_Rect region{80,110,1,1};
+            auto* image = SDL_RenderReadPixels(renderer, &region);
+            Uint8 r, g, b, a;
+            CHECK(image && SDL_ReadSurfacePixel(image, 0, 0, &r, &g, &b, &a));
+            SDL_DestroySurface(image);
+            CHECK(SDL_RenderPresent(renderer));
+            return vortex::packOpaqueRgb(r,g,b);
+        };
+        const auto gpu = sample();
+        CHECK(gpu == 0x5e676fff);
+        preview.selectBackend(Backend::CPU);
+        CHECK(preview.update(editor, renderer, 160, 120) && !preview.usingGpu);
+        CHECK(sample() == gpu && preview.pixels[110*160+80] == gpu);
+        preview.selectBackend(Backend::GPU);
+        for (int w : {161,300,511,128,160}) {
+            CHECK(preview.update(editor, renderer, w, 120) && preview.usingGpu);
+            CHECK(preview.pixels.size() == 160*120);
+        }
+        CHECK(sample() == gpu);
+        CHECK(editor.regionRevision() == revision && editor.document().automatic == drawing);
+        CHECK(!editor.dirty() && editor.canUndo() && !editor.canRedo() && preview.camera.x == -192);
+        const auto dir = std::filesystem::temp_directory_path() / ("vortex-gpu-" + std::to_string(SDL_GetTicksNS()));
+        CHECK(std::filesystem::create_directory(dir));
+        const auto file = dir / "tile.bmp";
+        auto* tile = SDL_CreateSurface(13, 11, SDL_PIXELFORMAT_RGB24);
+        CHECK(tile);
+        const auto replace = [&](Uint8 red, Uint8 blue) {
+            CHECK(SDL_FillSurfaceRect(tile, nullptr, SDL_MapSurfaceRGB(tile, red, 0, blue)));
+            CHECK(SDL_SaveBMP(tile, file.u8string().c_str()));
+            editor.importTexture(file, editor.activeMaterial);
+        };
+        replace(255, 0);
+        const auto id = editor.regionAt({-192,-192});
+        CHECK(editor.author(authoring::Paint{id,{1,{}},{1,{}}}));
+        CHECK(preview.update(editor, renderer, 160, 120) && preview.usingGpu && sample() == 0xff0000ff);
+        replace(0, 255);
+        CHECK(preview.update(editor, renderer, 160, 120) && preview.usingGpu && sample() == 0x0000ffff);
+        editor.undo();
+        CHECK(preview.update(editor, renderer, 160, 120) && preview.usingGpu && sample() == 0xff0000ff);
+        CHECK(editor.regionRevision() == revision && editor.canRedo());
+        preview.selectBackend(Backend::Automatic);
+        CHECK(preview.update(editor, renderer, 160, 120) && preview.usingGpu && editor.canRedo());
+        SDL_DestroySurface(tile);
+        CHECK(std::filesystem::remove(file) && std::filesystem::remove(dir));
+        editor.startAutomatic();
+        preview.retireDocument(editor);
+        CHECK(!preview.texture && !preview.usingGpu);
+        CHECK(preview.update(editor, renderer, 160, 120) && preview.usingGpu && sample() != gpu);
+    } else {
+        CHECK(!preview.usingGpu && !preview.gpuError.empty());
+        preview.selectBackend(Backend::GPU);
+        CHECK(preview.update(editor, renderer, 160, 120) && !preview.usingGpu && !preview.gpuError.empty());
+    }
+    const int result = api ? 0 : 77;
+    shutdownUI(workspace);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return result;
+}
+#endif
 } // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
     CHECK(SDL_Init(SDL_INIT_VIDEO));
+#ifdef VORTEX_EDITOR_GPU
+    if (argc == 2 && std::string(argv[1]) == "--gpu") return gpuPreview();
+#else
+    (void)argc;
+    (void)argv;
+#endif
     SDL_Window* window;
     SDL_Renderer* renderer;
     CHECK(SDL_CreateWindowAndRenderer("Preview tests", 960, 600,

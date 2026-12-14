@@ -85,6 +85,41 @@ void checkFormat(const fs::path& dir) {
     invalid(prefix + R"({"id":"9","a":[1,2],"b":[0,0]}]})");
 }
 
+void checkMigration(const fs::path& dir) {
+    const auto source = dir / "legacy.velevel", output = dir / "auto.velevel";
+    LevelDocument legacy;
+    legacy.legacyVersion = 1;
+    legacy.planes.mode = SurfaceMode::Global;
+    legacy.walls = {{1,{1,{0,0},{10,0},3}}, {2,{2,{10,0},{5,10},4}}, {3,{3,{5,10},{0,0},9}}};
+    writeDocument(source,legacy);
+    WallTools tools;
+    DocumentUI files;
+    auto& editor = tools.editor;
+    files.request(FileAction::Open,tools);
+    files.fileChosen(source,tools);
+    CHECK(!editor.document().automatic && editor.document().legacyVersion == 1);
+    files.request(FileAction::Save,tools);
+    CHECK(readDocument(source).legacyVersion == 1);
+    editor.select(3);
+    files.request(FileAction::Migrate,tools);
+    CHECK(files.stage() == FileStage::Migration);
+    files.respond(FileChoice::Cancel,tools);
+    CHECK(editor.selected()->id == 3 && !editor.dirty() && files.path() == source);
+    files.request(FileAction::Migrate,tools);
+    files.respond(FileChoice::Save,tools);
+    files.fileChosen(source,tools);
+    CHECK(files.stage() == FileStage::Error && files.path() == source && !editor.document().automatic);
+    files.respond(FileChoice::Cancel,tools);
+    files.request(FileAction::Migrate,tools);
+    files.respond(FileChoice::Save,tools);
+    files.fileChosen(output,tools);
+    CHECK(files.stage() == FileStage::Idle && files.path() == output && !editor.dirty());
+    CHECK(editor.document().automatic && editor.regionAt({5,5}) && !editor.regionAt({30,0}));
+    CHECK(editor.document().automatic->faces.begin()->second.floor == legacy.planes.floor);
+    CHECK(*readDocument(output).automatic == *editor.document().automatic);
+    CHECK(readDocument(source).legacyVersion == 1 && readDocument(source).walls == legacy.walls);
+}
+
 void checkPlaneFormat(const fs::path& dir) {
     const auto path = dir / "planes.velevel";
     const std::string prefix = R"({"format":"Vortex Editor Level","version":3,"walls":[],"materials":[],)";
@@ -248,11 +283,12 @@ void checkWorkflow(const fs::path& dir) {
     CHECK(files.path().empty() && !editor.dirty() && editor.walls().empty());
     CHECK(!editor.selected() && !editor.canUndo() && !editor.canRedo());
 
-    CHECK(editor.create({-1, 2}, {3, 4}) && editor.selected()->id == 1);
+    CHECK(editor.document().automatic && editor.create({-1, 2}, {3, 4}));
+    CHECK(editor.document().supports().at(1).id == 1);
     files.request(FileAction::Exit, tools);
     files.respond(FileChoice::Save, tools);
     files.fileChosen(dir / "last.velevel", tools);
-    CHECK(files.stage() == FileStage::Exit && readDocument(files.path()).walls == editor.walls());
+    CHECK(files.stage() == FileStage::Exit && *readDocument(files.path()).automatic == *editor.document().automatic);
 }
 } // namespace
 
@@ -261,6 +297,7 @@ int main() {
         TempDirectory directory;
         checkFormat(directory.path);
         checkPlaneFormat(directory.path);
+        checkMigration(directory.path);
         checkHistory();
         checkWorkflow(directory.path);
     } catch (const std::exception& e) {

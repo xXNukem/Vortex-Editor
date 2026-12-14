@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <vortex/core/geometry/segment.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <tuple>
+#include <type_traits>
 
 namespace {
 // Keep the prototype's DockSpaceOverViewport ID so existing dock assignments survive.
@@ -47,7 +49,7 @@ bool shortcutsEnabled() {
     return !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
 }
 
-FileAction fileMenu() {
+FileAction fileMenu(bool legacy) {
     const bool mac = ImGui::GetIO().ConfigMacOSXBehaviors;
     FileAction action = FileAction::None;
     if (ImGui::BeginMenu("File")) {
@@ -57,6 +59,7 @@ FileAction fileMenu() {
         if (ImGui::MenuItem("Save", mac ? "Cmd+S" : "Ctrl+S")) action = FileAction::Save;
         if (ImGui::MenuItem("Save As...", mac ? "Cmd+Shift+S" : "Ctrl+Shift+S")) action = FileAction::SaveAs;
         ImGui::Separator();
+        if (legacy && ImGui::MenuItem("Migrate to automatic copy...")) action = FileAction::Migrate;
         if (ImGui::MenuItem("Exit")) action = FileAction::Exit;
         ImGui::EndMenu();
     }
@@ -74,17 +77,21 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
     auto& editor = tools.editor;
     const auto& io = ImGui::GetIO();
     const bool mac = io.ConfigMacOSXBehaviors;
-    const bool canDelete = editing && tools.tool != Tool::Camera && editor.selected();
+    const auto edge = tools.selectedEdge();
+    const bool canDelete = editing && tools.tool != Tool::Camera && tools.tool != Tool::Region &&
+                           (edge || editor.selected() || editor.selectedSprite() || editor.selectedRegion());
     bool undo = false, redo = false, erase = false;
     if (ImGui::BeginMenu("Edit")) {
         undo = ImGui::MenuItem("Undo", mac ? "Cmd+Z" : "Ctrl+Z", false, editor.canUndo());
         redo = ImGui::MenuItem("Redo", mac ? "Cmd+Shift+Z" : "Ctrl+Shift+Z", false, editor.canRedo());
         ImGui::Separator();
-        erase = ImGui::MenuItem("Delete Wall", "Delete", false, canDelete);
+        erase = ImGui::MenuItem(edge ? "Remove Boundary" : editor.selectedRegion() ? "Delete Region" :
+                                editor.selectedSprite() ? "Delete Sprite" : "Delete Wall", "Delete", false, canDelete);
         ImGui::EndMenu();
     }
     if (idle && shortcutsEnabled()) {
-        if (editing && (tools.drag != WallTools::Part::None || tools.first) && ImGui::IsKeyPressed(ImGuiKey_Escape))
+        if (editing && (tools.drag != WallTools::Part::None || tools.first || tools.issue.reason != authoring::Error::None) &&
+            ImGui::IsKeyPressed(ImGuiKey_Escape))
             tools.cancel();
         if (!ImGui::IsAnyItemActive()) {
             // ImGui maps the logical Ctrl modifier to Command on macOS.
@@ -97,12 +104,24 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
             if (ImGui::IsKeyChordPressed(ImGuiKey_V)) tools.setTool(Tool::Select);
             if (ImGui::IsKeyChordPressed(ImGuiKey_W)) tools.setTool(Tool::Wall);
             if (ImGui::IsKeyChordPressed(ImGuiKey_C)) tools.setTool(Tool::Camera);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_S)) tools.setTool(Tool::Sprite);
+            if (!editor.document().automatic && ImGui::IsKeyChordPressed(ImGuiKey_R)) tools.setTool(Tool::Region);
+            if (tools.tool == Tool::Region) {
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape)) tools.setTool(Tool::Select);
+                else if (ImGui::IsKeyChordPressed(ImGuiKey_Enter)) tools.finishRegion();
+                else if (!tools.outline.empty() && ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
+                    tools.outline.pop_back();
+                    editor.clearRegionError();
+                }
+            }
+            if (tools.tool == Tool::Sprite && ImGui::IsKeyPressed(ImGuiKey_Escape)) tools.setTool(Tool::Select);
             if (ImGui::IsKeyChordPressed(ImGuiKey_G)) tools.snap = !tools.snap;
         }
     }
     if (undo || redo || erase) tools.cancel();
     if (undo) editor.undo();
     else if (redo) editor.redo();
+    else if (erase && edge) tools.apply(authoring::Remove{edge});
     else if (erase) editor.eraseSelected();
 }
 
@@ -112,81 +131,148 @@ void finishField(WallEditor& editor) {
     else editor.commit();
 }
 
-SDL_Texture* thumbnail(Workspace& workspace, std::uint16_t id, const Material& material) {
-    auto [item, first] = workspace.thumbnails.try_emplace(id);
+SDL_Texture* thumbnail(Workspace& workspace, Thumbnails& cache, std::uint16_t id,
+                       const std::shared_ptr<const TextureImage>& image) {
+    auto [item, first] = cache.try_emplace(id);
     auto& cached = item->second;
     if (first) {
-        cached.source = material.image;
-        const auto& texture = material.image->texture;
+        cached.source = image;
+        const auto& texture = image->wallTexture();
         using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
-        // SDL borrows RGB storage only during the scaled copy.
-        Surface source(SDL_CreateSurfaceFrom(texture.width, texture.height, SDL_PIXELFORMAT_RGB24,
-                       const_cast<vortex::Rgb*>(texture.pixels.data()), texture.width * 3), SDL_DestroySurface);
+        const bool masked = !image->indices.empty();
+        Surface source(nullptr, SDL_DestroySurface);
+        if (masked) {
+            source.reset(SDL_CreateSurface(texture.width, texture.height, SDL_PIXELFORMAT_RGBA32));
+            if (source) {
+                for (int y = 0; y < texture.height; ++y) {
+                    auto* row = static_cast<Uint8*>(source->pixels) + y * source->pitch;
+                    for (int x = 0; x < texture.width; ++x) {
+                        const auto i = y * texture.width + x;
+                        const auto rgb = texture.pixels[i];
+                        *row++ = rgb.r;
+                        *row++ = rgb.g;
+                        *row++ = rgb.b;
+                        *row++ = image->indices[i] ? 255 : 0;
+                    }
+                }
+            }
+        } else {
+            source.reset(SDL_CreateSurfaceFrom(texture.width, texture.height, SDL_PIXELFORMAT_RGB24,
+                         const_cast<vortex::Rgb*>(texture.pixels.data()), texture.width * 3));
+        }
         const int longest = std::max(texture.width, texture.height);
         Surface small(nullptr, SDL_DestroySurface);
         if (source && longest > 128)
             small.reset(SDL_ScaleSurface(source.get(), std::max(1, texture.width * 128 / longest),
-                                         std::max(1, texture.height * 128 / longest), SDL_SCALEMODE_LINEAR));
+                                         std::max(1, texture.height * 128 / longest),
+                                         masked ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR));
         if (auto* surface = longest > 128 ? small.get() : source.get())
             cached.texture.reset(SDL_CreateTextureFromSurface(SDL_GetRenderer(workspace.window), surface));
+        if (cached.texture && masked) SDL_SetTextureScaleMode(cached.texture.get(), SDL_SCALEMODE_NEAREST);
         if (!cached.texture) SDL_Log("Thumbnail failed: %s", SDL_GetError());
     }
     return cached.texture.get();
+}
+
+void drawIcon(SDL_Texture* image, ImVec2 pos, float size) {
+    auto* list = ImGui::GetWindowDrawList();
+    if (!image) {
+        list->AddRect(pos, {pos.x + size, pos.y + size}, IM_COL32(241, 161, 98, 255));
+        list->AddText(pos, IM_COL32(241, 161, 98, 255), "?");
+        return;
+    }
+    const float scale = size / std::max(image->w, image->h);
+    const float x = (size - scale * image->w) / 2, y = (size - scale * image->h) / 2;
+    list->AddImage(reinterpret_cast<ImTextureID>(image), {pos.x + x, pos.y + y}, {pos.x + size - x, pos.y + size - y});
 }
 
 void swatch(Workspace& workspace, std::uint16_t id, const Material* material, ImVec2 pos, float size,
             const vortex::Rgb* solid = nullptr) {
     auto* list = ImGui::GetWindowDrawList();
     if (material && material->image) {
-        if (auto* image = thumbnail(workspace, id, *material)) {
-            const float scale = size / std::max(image->w, image->h);
-            const float x = (size - scale * image->w) / 2, y = (size - scale * image->h) / 2;
-            list->AddImage(reinterpret_cast<ImTextureID>(image), {pos.x + x, pos.y + y},
-                           {pos.x + size - x, pos.y + size - y});
-            return;
-        }
+        if (auto* image = thumbnail(workspace, workspace.thumbnails, id, material->image))
+            return drawIcon(image, pos, size);
     }
     const auto rgb = material ? material->fallback : solid ? *solid : materialColor(id);
     list->AddRectFilled(pos, {pos.x + size, pos.y + size}, IM_COL32(rgb.r, rgb.g, rgb.b, 255), size * .1f);
 }
 
-bool materialRow(Workspace& workspace, std::uint16_t id, const Material& material, bool selected) {
+template<class Resource>
+bool resourceRow(Workspace& workspace, std::uint16_t id, const Resource& resource, bool selected) {
     const auto pos = ImGui::GetCursorScreenPos();
     const float line = ImGui::GetTextLineHeightWithSpacing();
     ImGui::PushID(id);
     const bool clicked = ImGui::Selectable("##item", selected, 0, {0, 2 * line});
     ImGui::PopID();
     if (ImGui::IsItemVisible()) {
-        swatch(workspace, id, &material, pos, 2 * line);
+        if constexpr (std::is_same_v<Resource, Material>) swatch(workspace, id, &resource, pos, 2 * line);
+        else drawIcon(workspace.spriteThumbnails[id].texture.get(), pos, 2 * line);
         char label[280], details[32];
-        std::snprintf(label, sizeof(label), "#%u  %s", unsigned(id), material.name.c_str());
-        if (material.image) {
-            const auto& texture = material.image->texture;
+        std::snprintf(label, sizeof(label), "#%u  %s", unsigned(id), resource.name.c_str());
+        if (resource.image) {
+            const auto& texture = resource.image->texture;
             std::snprintf(details, sizeof(details), "%d x %d", texture.width, texture.height);
         } else std::snprintf(details, sizeof(details), "Missing");
         const float x = pos.x + 2 * line + ImGui::GetStyle().ItemSpacing.x;
         auto* list = ImGui::GetWindowDrawList();
         list->AddText({x, pos.y}, ImGui::GetColorU32(selected ? ImGuiCol_CheckMark : ImGuiCol_Text), label);
-        list->AddText({x, pos.y + line}, material.image ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
+        list->AddText({x, pos.y + line}, resource.image ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
                       : IM_COL32(241, 161, 98, 255), details);
-        ImGui::SetItemTooltip("%s\n%s\n%s", label, details, material.reference.c_str());
+        ImGui::SetItemTooltip("%s\n%s\n%s", label, details, resource.reference.c_str());
     }
     return clicked;
+}
+
+void spriteResources(Workspace& workspace, bool narrow) {
+    auto& editor = workspace.tools.editor;
+    ImGui::PushID("sprites");
+    ImGui::SeparatorText("Sprites");
+    if (ImGui::Button(narrow ? "Import PNG..." : "Import Sprite...", {-1, 0})) workspace.files.importSprite();
+    ImGui::SetItemTooltip("Import a PNG, then place it with Sprite (S)");
+    ImGui::BeginDisabled(!editor.activeSprite);
+    if (ImGui::Button(narrow ? "Replace..." : "Replace PNG...", {-1, 0})) workspace.files.importSprite(editor.activeSprite);
+    ImGui::EndDisabled();
+    for (const auto& [id, resource] : editor.document().spriteResources)
+        if (resourceRow(workspace, id, resource, editor.activeSprite == id)) editor.activeSprite = id;
+    if (editor.activeSprite && ImGui::TreeNode("Instances")) {
+        bool any = false;
+        for (const auto& [id, sprite] : editor.document().sprites) {
+            if (sprite.resource != editor.activeSprite) continue;
+            any = true;
+            const auto label = "Sprite #" + std::to_string(id);
+            if (ImGui::Selectable(label.c_str(), editor.selectedSprite() == &sprite)) {
+                workspace.tools.setTool(WallTools::Tool::Select);
+                editor.selectSprite(id);
+            }
+        }
+        if (!any) ImGui::TextDisabled("None placed");
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
 }
 
 void resources(Workspace& workspace) {
     auto& editor = workspace.tools.editor;
     const auto& materials = editor.document().materials;
     // Discard stale handles before ImGui borrows any textures for this frame.
-    if (workspace.thumbnailRevision != editor.materialRevision()) {
-        auto& cache = workspace.thumbnails;
+    auto prune = [](Thumbnails& cache, const auto& catalog) {
         for (auto it = cache.begin(); it != cache.end();) {
-            const auto item = materials.find(it->first);
-            if (item == materials.end() || !item->second.image || it->second.source.lock() != item->second.image)
+            const auto item = catalog.find(it->first);
+            if (item == catalog.end() || !item->second.image || it->second.source.lock() != item->second.image)
                 it = cache.erase(it);
             else ++it;
         }
+    };
+    if (workspace.thumbnailRevision != editor.materialRevision()) {
+        prune(workspace.thumbnails, materials);
         workspace.thumbnailRevision = editor.materialRevision();
+    }
+    if (workspace.spriteThumbnailRevision != editor.resourceRevision()) {
+        const auto& sprites = editor.document().spriteResources;
+        prune(workspace.spriteThumbnails, sprites);
+        for (const auto& [id, resource] : sprites)
+            if (resource.image) thumbnail(workspace, workspace.spriteThumbnails, id, resource.image);
+        workspace.spriteThumbnailRevision = editor.resourceRevision();
     }
     if (!workspace.resources) return;
     if (ImGui::Begin("Resources", &workspace.resources)) {
@@ -203,7 +289,8 @@ void resources(Workspace& workspace) {
         ImGui::SeparatorText("Materials");
         if (materials.empty()) ImGui::TextWrapped("Import a PNG or BMP to create a material.");
         for (const auto& [id, material] : materials)
-            if (materialRow(workspace, id, material, editor.activeMaterial == id)) editor.activeMaterial = id;
+            if (resourceRow(workspace, id, material, editor.activeMaterial == id)) editor.activeMaterial = id;
+        spriteResources(workspace, narrow);
     }
     ImGui::End();
 }
@@ -226,7 +313,7 @@ bool materialPicker(Workspace& workspace, std::optional<std::uint16_t>& selected
     if (ImGui::BeginCombo("##choose", assigned ? assigned->name.c_str() : empty)) {
         if (solid && ImGui::Selectable(empty, !selected)) selected.reset();
         for (const auto& [id, material] : materials) {
-            if (materialRow(workspace, id, material, id == selected)) {
+            if (resourceRow(workspace, id, material, id == selected)) {
                 selected = id;
                 editor.activeMaterial = id;
             }
@@ -239,35 +326,264 @@ bool materialPicker(Workspace& workspace, std::optional<std::uint16_t>& selected
     return selected != previous;
 }
 
+void surfaceMode(WallEditor& editor) {
+    if (editor.document().automatic) return;
+    auto planes = editor.document().planes;
+    auto option = [&](const char* label, SurfaceMode mode, const char* hint) {
+        const bool active = planes.mode == mode;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+        if (ImGui::SmallButton(label) && !active) {
+            planes.mode = mode;
+            editor.setPlanes(planes);
+        }
+        if (active) ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("%s", hint);
+    };
+    option("Global", SurfaceMode::Global, "Use infinite planes. Keep the region definitions.");
+    ImGui::SameLine();
+    option("Regions", SurfaceMode::Regions, "Limit the floor and ceiling to drawn regions.");
+}
+
+bool surfaceField(Workspace& workspace, const char* name, PlaneSurface& plane, bool background = false) {
+    ImGui::PushID(name);
+    ImGui::SeparatorText(name);
+    bool changed = !background && materialPicker(workspace, plane.material, &plane.color);
+    if (!background && plane.material) {
+        ImGui::TextDisabled("Material #%u", unsigned(*plane.material));
+    } else {
+        auto& rgb = plane.color;
+        std::uint8_t channels[]{rgb.r, rgb.g, rgb.b};
+        ImGui::SetNextItemWidth(-3 * ImGui::GetFontSize());
+        if (ImGui::InputScalarN("RGB", ImGuiDataType_U8, channels, 3)) {
+            rgb = {channels[0], channels[1], channels[2]};
+            changed = true;
+        }
+    }
+    ImGui::PopID();
+    return changed;
+}
+
 void levelInspector(Workspace& workspace) {
     auto& editor = workspace.tools.editor;
     auto planes = editor.document().planes;
-    auto surface = [&](const char* name, PlaneSurface& plane) {
-        ImGui::PushID(name);
-        ImGui::SeparatorText(name);
-        if (materialPicker(workspace, plane.material, &plane.color)) editor.setPlanes(planes);
-        if (plane.material) {
-            ImGui::TextDisabled("Material #%u", unsigned(*plane.material));
-        } else {
-            auto& rgb = plane.color;
-            std::uint8_t channels[]{rgb.r, rgb.g, rgb.b};
-            ImGui::SetNextItemWidth(-3 * ImGui::GetFontSize());
-            if (ImGui::InputScalarN("RGB", ImGuiDataType_U8, channels, 3)) {
-                rgb = {channels[0], channels[1], channels[2]};
-                editor.setPlanes(planes);
-            }
-        }
-        ImGui::PopID();
-    };
-    surface("Floor", planes.floor);
-    surface("Ceiling", planes.ceiling);
+    const bool bounded = planes.mode == SurfaceMode::Regions;
+    if (const auto& drawing = editor.document().automatic) {
+        ImGui::Text("Faces %zu   Edges %zu", drawing->faces.size(), drawing->network->edges.size());
+        ImGui::TextWrapped("Wall (W) creates floors and ceilings when a loop closes. Select (V) inside a face to edit it.");
+    } else if (bounded) ImGui::TextWrapped("Draw regions with R. Outside them only the background colors apply.");
+    if (surfaceField(workspace, bounded ? "Lower background" : "Floor", planes.floor, bounded))
+        editor.setPlanes(planes);
+    if (surfaceField(workspace, bounded ? "Upper background" : "Ceiling", planes.ceiling, bounded))
+        editor.setPlanes(planes);
     ImGui::SeparatorText("Repeat");
     ImGui::SetNextItemWidth(-1);
     // ImGui validates scalar inputs on Enter or focus loss, once per edit.
     if (ImGui::InputDouble("##repeat", &planes.repeat, 0, 0, "%.17g") && !editor.setPlanes(planes))
         ImGui::SetTooltip("Use a positive finite period");
     ImGui::TextWrapped("World units per tile on both surfaces.");
-    if (ImGui::Button("Reset surfaces", {-1, 0})) editor.setPlanes({});
+    if (ImGui::Button("Reset surfaces", {-1, 0})) {
+        LevelPlanes defaults;
+        defaults.mode = planes.mode;
+        if (bounded) {
+            defaults.floor.material = planes.floor.material;
+            defaults.ceiling.material = planes.ceiling.material;
+        }
+        editor.setPlanes(defaults);
+    }
+}
+
+void automaticInspector(Workspace& workspace) {
+    using namespace authoring;
+    auto& tools = workspace.tools;
+    const auto drawing = tools.editor.document().automatic;
+    const auto& net = *drawing->network;
+    const auto selection = tools.editor.selection();
+    const auto id = selection.id;
+    if (selection.kind == Kind::Face) {
+        auto card = drawing->faces.at(id);
+        ImGui::Text("Face #%llu", static_cast<unsigned long long>(id));
+        const bool changed = surfaceField(workspace,"Floor",card.floor);
+        if (surfaceField(workspace,"Ceiling",card.ceiling) || changed)
+            tools.apply(Paint{id,card.floor,card.ceiling});
+        return;
+    }
+    if (selection.kind == Kind::Vertex) {
+        ImGui::Text("Vertex #%llu", static_cast<unsigned long long>(id));
+        auto p = net.vertices.at(id);
+        ImGui::BeginDisabled(workspace.preview.active);
+        ImGui::SetNextItemWidth(-2*ImGui::GetFontSize());
+        bool changed = ImGui::InputDouble("X",&p.x,0,0,"%.17g");
+        ImGui::SetNextItemWidth(-2*ImGui::GetFontSize());
+        changed |= ImGui::InputDouble("Y",&p.y,0,0,"%.17g");
+        if (changed) tools.apply(Move{id,p});
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Incident edges");
+        for (auto e : net.edges)
+            if ((e.a == id || e.b == id) && ImGui::Selectable(("Edge #" + std::to_string(e.id)).c_str()))
+                tools.editor.pick({Kind::Edge,e.id});
+        return;
+    }
+    const auto key = tools.selectedEdge();
+    const auto it = std::find_if(net.edges.begin(),net.edges.end(),[&](Edge e){return e.id == key;});
+    if (it == net.edges.end()) return;
+    const auto a = net.vertices.at(it->a), b = net.vertices.at(it->b);
+    const auto panel = drawing->vertical->panels.find(key);
+    const bool hasPanel = panel != drawing->vertical->panels.end();
+    const bool active = hasPanel && panel->second.active;
+    ImGui::Text("Edge #%llu",static_cast<unsigned long long>(key));
+    if (hasPanel) {
+        ImGui::Text("%s #%llu",active ? "Physical wall" : "Opening, saved wall",
+                    static_cast<unsigned long long>(panel->second.id));
+        std::optional<std::uint16_t> material = panel->second.material;
+        if (materialPicker(workspace,material)) tools.apply(SetWall{key,active,material});
+        int value = *material;
+        ImGui::SetNextItemWidth(-6*ImGui::GetFontSize());
+        if (ImGui::InputInt("Material",&value,0,0) && value >= 0 && value <= UINT16_MAX)
+            tools.apply(SetWall{key,active,static_cast<std::uint16_t>(value)});
+    } else ImGui::TextDisabled("Open boundary");
+    ImGui::BeginDisabled(workspace.preview.active);
+    ImGui::SeparatorText("Boundary");
+    if (ImGui::Button(active ? "Make opening" : hasPanel ? "Restore wall" : "Add wall",{-1,0})) {
+        if (tools.apply(SetWall{key,!active,hasPanel ? std::nullopt : tools.editor.activeMaterial}))
+            tools.editor.pick({Kind::Edge,key});
+    }
+    ImGui::SetItemTooltip("Keep both faces. Openings have no collision.");
+    if (ImGui::Button("Split at midpoint",{-1,0})) tools.apply(Split{key,vortex::segmentPoint(a,b,.5)});
+    if (active && ImGui::Button("Open middle third",{-1,0}))
+        tools.apply(OpenSpan{key,vortex::segmentPoint(a,b,1./3),vortex::segmentPoint(a,b,2./3)});
+    if (ImGui::Button("Remove boundary",{-1,0})) tools.apply(Remove{key});
+    ImGui::SetItemTooltip("Delete the entire edge. Faces may merge or open to the exterior.");
+    ImGui::EndDisabled();
+}
+
+void resolveMerge(WallTools& tools) {
+    const auto issue = tools.issue;
+    if (issue.reason != authoring::Error::Merge) return;
+    constexpr char title[] = "Merge faces";
+    if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+    if (!ImGui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextUnformatted("Choose the finish to keep for each surface.");
+    const auto choose = [&](const char* name, RegionId& donor, bool floor) {
+        ImGui::PushID(name);
+        ImGui::SeparatorText(name);
+        for (auto id : {issue.first,issue.second}) {
+            const auto& card = tools.editor.document().automatic->faces.at(id);
+            const auto& plane = floor ? card.floor : card.ceiling;
+            const auto label = "Face #" + std::to_string(id) + "   " +
+                (plane.material ? tools.editor.document().materials.at(*plane.material).name :
+                "RGB " + std::to_string(plane.color.r) + ", " + std::to_string(plane.color.g) +
+                ", " + std::to_string(plane.color.b));
+            if (ImGui::RadioButton(label.c_str(),donor == id)) donor = id;
+        }
+        ImGui::PopID();
+    };
+    if (issue.floorConflict) choose("Floor",tools.floorFrom,true);
+    if (issue.ceilingConflict) choose("Ceiling",tools.ceilingFrom,false);
+    ImGui::BeginDisabled((issue.floorConflict && !tools.floorFrom) ||
+                         (issue.ceilingConflict && !tools.ceilingFrom));
+    if (ImGui::Button("Merge")) {
+        tools.apply(authoring::Remove{issue.edge,tools.floorFrom,tools.ceilingFrom});
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        tools.cancel();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void regionInspector(Workspace& workspace) {
+    auto& editor = workspace.tools.editor;
+    const auto id = editor.selectedRegion();
+    const auto& region = editor.document().regions.at(id);
+    ImGui::PushID(("region" + std::to_string(id)).c_str());
+    ImGui::Text("Region #%llu", static_cast<unsigned long long>(id));
+    if (editor.document().planes.mode == SurfaceMode::Global)
+        ImGui::TextWrapped("Switch to Regions to preview these surfaces.");
+    auto floor = region.floor, ceiling = region.ceiling;
+    const bool changed = surfaceField(workspace, "Floor", floor);
+    if (surfaceField(workspace, "Ceiling", ceiling) || changed)
+        editor.editRegion({region.contour, floor, ceiling});
+    ImGui::SeparatorText("Contour");
+    ImGui::Text("%zu vertices", region.contour.size());
+    ImGui::BeginDisabled(workspace.preview.active);
+    for (std::size_t i = 0; i < region.contour.size(); ++i) {
+        ImGui::PushID(int(i));
+        ImGui::TextDisabled("#%zu", i + 1);
+        ImGui::SameLine();
+        const bool insert = ImGui::SmallButton("Split");
+        ImGui::SetItemTooltip("Insert a midpoint after this vertex, including on a shared edge.");
+        ImGui::SameLine();
+        const bool remove = ImGui::SmallButton("Remove");
+        auto point = region.contour[i];
+        auto field = [&](const char* label, double& value) {
+            ImGui::SetNextItemWidth(-2 * ImGui::GetFontSize());
+            return ImGui::InputDouble(label, &value, 0, 0, "%.17g");
+        };
+        bool moved = field("X", point.x);
+        moved |= field("Y", point.y);
+        ImGui::PopID();
+        if (moved) {
+            auto next = region;
+            next.contour[i] = point;
+            editor.editRegion(std::move(next));
+        }
+        if (insert || remove) {
+            if (insert) editor.splitEdge(i);
+            else editor.removeVertex(i);
+            break;
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+}
+
+void spriteInspector(Workspace& workspace) {
+    auto& editor = workspace.tools.editor;
+    auto sprite = *editor.currentSprite();
+    const auto& catalog = editor.document().spriteResources;
+    ImGui::PushID(("sprite" + std::to_string(sprite.id)).c_str());
+    ImGui::Text("Sprite #%llu", static_cast<unsigned long long>(sprite.id));
+    const auto& assigned = catalog.at(sprite.resource);
+    const float size = ImGui::GetFrameHeight();
+    drawIcon(workspace.spriteThumbnails[sprite.resource].texture.get(), ImGui::GetCursorScreenPos(), size);
+    ImGui::Dummy({size, size});
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    ImGui::SetNextWindowSizeConstraints({16 * ImGui::GetFontSize(), 0}, {FLT_MAX, 12 * size});
+    bool changed = false;
+    const auto label = "#" + std::to_string(sprite.resource) + "  " + assigned.name;
+    if (ImGui::BeginCombo("##resource", label.c_str())) {
+        for (const auto& [id, resource] : catalog) {
+            if (resourceRow(workspace, id, resource, id == sprite.resource)) {
+                sprite.resource = id;
+                changed = true;
+            }
+            if (id == sprite.resource) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (!assigned.image) ImGui::TextWrapped("Missing PNG. Replace it in Resources.");
+    ImGui::SeparatorText("Position");
+    auto field = [&](const char* label, double& value) {
+        ImGui::SetNextItemWidth(-4 * ImGui::GetFontSize());
+        changed |= ImGui::InputDouble(label, &value, 0, 0, "%.17g");
+    };
+    field("X", sprite.position.x);
+    field("Y", sprite.position.y);
+    field("Z", sprite.z);
+    field("Height", sprite.height);
+    const float width = ImGui::GetContentRegionAvail().x;
+    changed |= ImGui::Checkbox("Flip X", &sprite.flipX);
+    if (width >= 2 * ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x) ImGui::SameLine();
+    changed |= ImGui::Checkbox("Flip Y", &sprite.flipY);
+    if (changed) {
+        if (editor.previewSprite(sprite)) editor.commit();
+        else ImGui::SetTooltip("Use finite coordinates and a positive height");
+    }
+    ImGui::PopID();
 }
 
 void wallInspector(Workspace& workspace) {
@@ -324,13 +640,31 @@ FileAction menuBar(Workspace& workspace) {
     if (ImGui::BeginMainMenuBar()) {
         const bool idle = workspace.files.stage() == FileStage::Idle;
         ImGui::BeginDisabled(!idle);
-        action = fileMenu();
+        action = fileMenu(!workspace.tools.editor.document().automatic);
         editMenu(workspace.tools, idle, !workspace.preview.active);
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Resources", nullptr, &workspace.resources);
             ImGui::MenuItem("Viewport", nullptr, &workspace.viewport);
             ImGui::MenuItem("Inspector", nullptr, &workspace.inspector);
             ImGui::Separator();
+            if (ImGui::BeginMenu("Rendering Backend")) {
+                auto& preview = workspace.preview;
+                for (auto option : {Backend::Automatic, Backend::CPU, Backend::GPU}) {
+                    const char* label = option == Backend::Automatic ? "Automatic" :
+                                        option == Backend::CPU ? "CPU" : "GPU";
+                    if (ImGui::MenuItem(label, nullptr, option == preview.requested))
+                        preview.selectBackend(option);
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("Preview: %s", preview.texture ? (preview.usingGpu ? "GPU" : "CPU") : "Idle");
+                if (!preview.gpuApi.empty()) ImGui::TextDisabled("Device: %s", preview.gpuApi.c_str());
+                if (!preview.gpuError.empty()) {
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 22 * ImGui::GetFontSize());
+                    ImGui::TextWrapped("%s", preview.gpuError.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+                ImGui::EndMenu();
+            }
             scaleMenu(workspace.zoomPercent);
             if (ImGui::MenuItem("Restore Default Layout")) workspace.resetLayout = true;
             ImGui::EndMenu();
@@ -377,6 +711,9 @@ void loadWorkspace(Workspace& workspace) {
     handler.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line) {
         auto& w = *static_cast<Workspace*>(entry);
         int zoom, resources, viewport, inspector;
+        if (std::strcmp(line, "Backend=CPU") == 0) w.preview.selectBackend(Backend::CPU);
+        if (std::strcmp(line, "Backend=GPU") == 0) w.preview.selectBackend(Backend::GPU);
+        if (std::strcmp(line, "Backend=Automatic") == 0) w.preview.selectBackend(Backend::Automatic);
         if (std::sscanf(line, "Zoom=%d", &zoom) == 1 &&
             std::find(std::begin(zoomLevels), std::end(zoomLevels), zoom) != std::end(zoomLevels))
             w.zoomPercent = zoom;
@@ -389,8 +726,9 @@ void loadWorkspace(Workspace& workspace) {
     };
     handler.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out) {
         const auto& w = *static_cast<Workspace*>(h->UserData);
-        out->appendf("[Vortex][Workspace]\nZoom=%d\nPanels=%d,%d,%d\n\n",
-                     w.zoomPercent, w.resources, w.viewport, w.inspector);
+        out->appendf("[Vortex][Workspace]\nZoom=%d\nPanels=%d,%d,%d\nBackend=%s\n\n",
+                     w.zoomPercent, w.resources, w.viewport, w.inspector,
+                     w.preview.requested == Backend::GPU ? "GPU" : w.preview.requested == Backend::CPU ? "CPU" : "Automatic");
     };
     ImGui::AddSettingsHandler(&handler);
 
@@ -405,8 +743,9 @@ void loadWorkspace(Workspace& workspace) {
 }
 
 bool drawWorkspace(Workspace& workspace) {
+    workspace.preview.retireDocument(workspace.tools.editor);
     auto preferences = [&] {
-        return std::make_tuple(workspace.zoomPercent, workspace.resources, workspace.viewport, workspace.inspector);
+        return std::make_tuple(workspace.zoomPercent, workspace.resources, workspace.viewport, workspace.inspector, workspace.preview.requested);
     };
     const auto previous = preferences();
     const auto action = menuBar(workspace);
@@ -422,7 +761,8 @@ bool drawWorkspace(Workspace& workspace) {
                                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         if (visible && workspace.viewport)
             drawViewport(workspace.view, workspace.tools, workspace.preview, workspace.window,
-                         workspace.files.stage() == FileStage::Idle && action == FileAction::None);
+                         workspace.files.stage() == FileStage::Idle && action == FileAction::None,
+                         workspace.spriteThumbnails);
         ImGui::End();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
@@ -433,16 +773,30 @@ bool drawWorkspace(Workspace& workspace) {
     }
     if (workspace.inspector) {
         if (ImGui::Begin("Inspector", &workspace.inspector)) {
-            if (workspace.tools.editor.selected()) {
-                wallInspector(workspace);
-                if (ImGui::CollapsingHeader("Level surfaces")) levelInspector(workspace);
+            auto& editor = workspace.tools.editor;
+            const auto pick = editor.selection();
+            if (editor.selected() || editor.selectedSprite() || editor.selectedRegion() || pick.id) {
+                if (pick.id) {
+                    ImGui::PushID((std::to_string(int(pick.kind)) + "/" + std::to_string(pick.id)).c_str());
+                    automaticInspector(workspace);
+                    ImGui::PopID();
+                } else if (editor.selectedRegion()) {
+                    surfaceMode(editor);
+                    regionInspector(workspace);
+                } else if (editor.selectedSprite()) spriteInspector(workspace);
+                else wallInspector(workspace);
+                if (ImGui::CollapsingHeader("Level surfaces")) {
+                    if (!editor.selectedRegion()) surfaceMode(editor);
+                    levelInspector(workspace);
+                }
             } else {
-                ImGui::TextUnformatted("Level surfaces");
+                surfaceMode(editor);
                 levelInspector(workspace);
             }
         }
         ImGui::End();
     }
+    resolveMerge(workspace.tools);
     if (previous != preferences()) ImGui::MarkIniSettingsDirty();
     workspace.files.request(action, workspace.tools);
     workspace.files.draw(workspace.window, workspace.tools);

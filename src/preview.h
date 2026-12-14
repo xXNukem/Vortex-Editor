@@ -3,17 +3,34 @@
 #include <SDL3/SDL_render.h>
 #include <vortex/core/geometry/slide.h>
 #include <vortex/core/math/constants.h>
+#include <vortex/render/first_person/planes/plane_regions.h>
 #include <vortex/render/first_person/render_workers.h>
 #include <vortex/render/first_person/scene_renderer.h>
 
+#ifdef VORTEX_EDITOR_GPU
+#include <vortex/gpu/scene_materials.h>
+#endif
+
+#include <string>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <vector>
 
 struct LevelDocument;
+struct TextureImage;
 class WallEditor;
 
+enum class Backend { Automatic, CPU, GPU };
+
 struct Preview3D {
+    Backend requested = Backend::Automatic;
+    bool usingGpu = false;
+    std::string gpuApi, gpuError;
+    void resetGraphics();
+    void selectBackend(Backend backend);
+    void retireDocument(const WallEditor& editor);
+
     static constexpr double fov = vortex::math::pi / 2;
     bool active = false;
     bool captured = false;
@@ -31,6 +48,24 @@ struct Preview3D {
     void navigate(const WallEditor& editor, double forward, double right, double seconds);
     void release(SDL_Window* window);
 
+private:
+#ifdef VORTEX_EDITOR_GPU
+    struct GpuScene {
+        explicit GpuScene(SDL_GPUDevice* device)
+            : scene(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM), materials(device, {}) {}
+        vortex::gpu::SceneRenderer scene;
+        vortex::gpu::SceneMaterials materials;
+        std::vector<vortex::planes::Surface> sources;
+        std::uint64_t catalog = 0, walls = 0;
+    };
+    // Destroy the SDL view before releasing the Vortex color attachment.
+    std::unique_ptr<GpuScene> gpu_;
+    bool updateGpu(const WallEditor&, const vortex::first_person::View&, SDL_Renderer*);
+#endif
+    std::uint64_t documentRevision_ = 0;
+    bool drawScene(const WallEditor&, const vortex::first_person::View&);
+
+public:
     // Per-viewport resources. The scene and material callback are borrowed by
     // Vortex only for the synchronous render. ImGui borrows the texture per frame.
     vortex::PreparedRayScene scene;
@@ -43,11 +78,19 @@ struct Preview3D {
 private:
     // The UI thread serializes renders. Keep the non-movable pool across frames.
     std::unique_ptr<vortex::first_person::RenderWorkers> workers_;
+    std::vector<vortex::planes::RegionMaterials> regionMaterials_;
+    void syncSprites(const WallEditor& editor);
+    vortex::sprites::Bank bank_;
+    std::vector<vortex::sprites::Instance> objects_;
+    std::map<std::uint16_t, std::size_t> slots_;
+    std::vector<std::weak_ptr<const TextureImage>> sources_;
+    std::uint64_t spriteRevision_ = 0, resourceRevision_ = 0;
     std::vector<vortex::Segment> segments_;
+    std::vector<vortex::PreparedRaySurface> maskedWalls_;
     bool autoFrame_ = true;
     std::uint64_t geometryRevision_ = 0;
     std::uint64_t renderedRevision_ = 0;
-    std::uint64_t materialRevision_ = 0;
+    std::uint64_t materialRevision_ = 0, maskRevision_ = 0;
     vortex::CameraPose rendered_;
 };
 

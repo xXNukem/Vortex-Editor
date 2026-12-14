@@ -439,6 +439,8 @@ int main(int, char**) {
     workspace.zoomPercent = 0;
     frame();
     frame();
+    workspace.tools.editor.reset(); // Exercise legacy endpoint editing and the v5 workflow.
+    workspace.tools.setTool(WallTools::Tool::Select);
     checkEditing(workspace, frame);
 
     // Inject only the chosen path. Save again by shortcut, then restart the UI.

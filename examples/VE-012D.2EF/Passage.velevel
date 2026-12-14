@@ -1,0 +1,493 @@
+{
+  "edges": [
+    {
+      "a": "1",
+      "b": "4",
+      "id": "4",
+      "wall": {
+        "active": true,
+        "id": "4",
+        "material": 1,
+        "support": "4"
+      }
+    },
+    {
+      "a": "1",
+      "b": "2",
+      "id": "1",
+      "wall": {
+        "active": true,
+        "id": "1",
+        "material": 1,
+        "support": "1"
+      }
+    },
+    {
+      "a": "4",
+      "b": "3",
+      "id": "3",
+      "wall": {
+        "active": true,
+        "id": "3",
+        "material": 1,
+        "support": "3"
+      }
+    },
+    {
+      "a": "13",
+      "b": "14",
+      "id": "14",
+      "wall": {
+        "active": true,
+        "id": "14",
+        "material": 1,
+        "support": "14"
+      }
+    },
+    {
+      "a": "15",
+      "b": "16",
+      "id": "15",
+      "wall": {
+        "active": true,
+        "id": "15",
+        "material": 6,
+        "support": "15"
+      }
+    },
+    {
+      "a": "2",
+      "b": "7",
+      "id": "2",
+      "wall": {
+        "active": true,
+        "id": "2",
+        "material": 1,
+        "support": "2"
+      }
+    },
+    {
+      "a": "2",
+      "b": "5",
+      "id": "5",
+      "wall": {
+        "active": true,
+        "id": "5",
+        "material": 1,
+        "support": "5"
+      }
+    },
+    {
+      "a": "7",
+      "b": "8",
+      "id": "8",
+      "wall": {
+        "active": false,
+        "id": "8",
+        "material": 1,
+        "support": "2"
+      }
+    },
+    {
+      "a": "8",
+      "b": "3",
+      "id": "9",
+      "wall": {
+        "active": true,
+        "id": "9",
+        "material": 1,
+        "support": "2"
+      }
+    },
+    {
+      "a": "3",
+      "b": "6",
+      "id": "7",
+      "wall": {
+        "active": true,
+        "id": "7",
+        "material": 1,
+        "support": "7"
+      }
+    },
+    {
+      "a": "9",
+      "b": "12",
+      "id": "13",
+      "wall": {
+        "active": true,
+        "id": "13",
+        "material": 1,
+        "support": "13"
+      }
+    },
+    {
+      "a": "9",
+      "b": "10",
+      "id": "10",
+      "wall": {
+        "active": true,
+        "id": "10",
+        "material": 1,
+        "support": "10"
+      }
+    },
+    {
+      "a": "12",
+      "b": "11",
+      "id": "12",
+      "wall": {
+        "active": true,
+        "id": "12",
+        "material": 1,
+        "support": "12"
+      }
+    },
+    {
+      "a": "10",
+      "b": "11",
+      "id": "11",
+      "wall": {
+        "active": true,
+        "id": "11",
+        "material": 1,
+        "support": "11"
+      }
+    },
+    {
+      "a": "5",
+      "b": "6",
+      "id": "6",
+      "wall": {
+        "active": true,
+        "id": "6",
+        "material": 1,
+        "support": "6"
+      }
+    }
+  ],
+  "faces": [
+    {
+      "anchor": {
+        "edge": "1",
+        "from": "1"
+      },
+      "ceiling": {
+        "color": [
+          62,
+          77,
+          95
+        ],
+        "material": 5
+      },
+      "floor": {
+        "color": [
+          94,
+          103,
+          111
+        ],
+        "material": 2
+      },
+      "id": "1"
+    },
+    {
+      "anchor": {
+        "edge": "9",
+        "from": "3"
+      },
+      "ceiling": {
+        "color": [
+          62,
+          77,
+          95
+        ],
+        "material": 3
+      },
+      "floor": {
+        "color": [
+          94,
+          103,
+          111
+        ],
+        "material": 4
+      },
+      "id": "2"
+    },
+    {
+      "anchor": {
+        "edge": "10",
+        "from": "9"
+      },
+      "ceiling": {
+        "color": [
+          62,
+          77,
+          95
+        ],
+        "material": 2
+      },
+      "floor": {
+        "color": [
+          94,
+          103,
+          111
+        ],
+        "material": 4
+      },
+      "id": "3"
+    }
+  ],
+  "format": "Vortex Editor Level",
+  "materials": [
+    {
+      "fallback": [
+        224,
+        138,
+        105
+      ],
+      "id": 1,
+      "name": "Brick",
+      "texture": "textures/1cc89cdaa6de7fa6cda6bc37259e97c6.png"
+    },
+    {
+      "fallback": [
+        116,
+        194,
+        161
+      ],
+      "id": 2,
+      "name": "Jade",
+      "texture": "textures/ca5ef4aee55cc3eaddeae53a0c408e8a.png"
+    },
+    {
+      "fallback": [
+        224,
+        193,
+        122
+      ],
+      "id": 3,
+      "name": "Ochre",
+      "texture": "textures/442db070b816fe24e06bd56b6fa0af51.png"
+    },
+    {
+      "fallback": [
+        166,
+        145,
+        209
+      ],
+      "id": 4,
+      "name": "Indigo",
+      "texture": "textures/a7c9b2ccf5ea2a0b3c4311cc24e96d74.png"
+    },
+    {
+      "fallback": [
+        118,
+        195,
+        209
+      ],
+      "id": 5,
+      "name": "Ivory",
+      "texture": "textures/7cba5b39ca9ce1660e8f5d54fc35959e.png"
+    },
+    {
+      "fallback": [
+        204,
+        129,
+        159
+      ],
+      "id": 6,
+      "name": "Grille",
+      "texture": "textures/3594845201402481649cb61ad5383bde.png"
+    }
+  ],
+  "next": {
+    "edge": "16",
+    "face": "4",
+    "sprite": "5",
+    "vertex": "17",
+    "wall": "16"
+  },
+  "planes": {
+    "ceiling": {
+      "color": [
+        41,
+        52,
+        69
+      ],
+      "material": null
+    },
+    "floor": {
+      "color": [
+        69,
+        74,
+        79
+      ],
+      "material": null
+    },
+    "repeat": 64.0
+  },
+  "spriteResources": [
+    {
+      "id": 1,
+      "name": "Beacon",
+      "texture": "textures/e2896d95c79cad8f72b82fd41d365f4e.png"
+    }
+  ],
+  "sprites": [
+    {
+      "flipX": false,
+      "flipY": false,
+      "height": 32.0,
+      "id": "1",
+      "resource": 1,
+      "x": -96.0,
+      "y": -32.0,
+      "z": 0.0
+    },
+    {
+      "flipX": false,
+      "flipY": false,
+      "height": 32.0,
+      "id": "2",
+      "resource": 1,
+      "x": -64.0,
+      "y": 64.0,
+      "z": 0.0
+    },
+    {
+      "flipX": false,
+      "flipY": false,
+      "height": 32.0,
+      "id": "3",
+      "resource": 1,
+      "x": 64.0,
+      "y": -32.0,
+      "z": 0.0
+    },
+    {
+      "flipX": false,
+      "flipY": false,
+      "height": 32.0,
+      "id": "4",
+      "resource": 1,
+      "x": 224.0,
+      "y": 32.0,
+      "z": 0.0
+    }
+  ],
+  "version": 6,
+  "vertices": [
+    {
+      "id": "1",
+      "xy": [
+        -256.0,
+        -96.0
+      ]
+    },
+    {
+      "id": "2",
+      "xy": [
+        0.0,
+        -96.0
+      ]
+    },
+    {
+      "id": "3",
+      "xy": [
+        0.0,
+        96.0
+      ]
+    },
+    {
+      "id": "4",
+      "xy": [
+        -256.0,
+        96.0
+      ]
+    },
+    {
+      "id": "5",
+      "xy": [
+        256.0,
+        -96.0
+      ]
+    },
+    {
+      "id": "6",
+      "xy": [
+        256.0,
+        96.0
+      ]
+    },
+    {
+      "id": "7",
+      "xy": [
+        0.0,
+        -32.0
+      ]
+    },
+    {
+      "id": "8",
+      "xy": [
+        0.0,
+        31.999999999999993
+      ]
+    },
+    {
+      "id": "9",
+      "xy": [
+        96.0,
+        0.0
+      ]
+    },
+    {
+      "id": "10",
+      "xy": [
+        192.0,
+        0.0
+      ]
+    },
+    {
+      "id": "11",
+      "xy": [
+        192.0,
+        64.0
+      ]
+    },
+    {
+      "id": "12",
+      "xy": [
+        96.0,
+        64.0
+      ]
+    },
+    {
+      "id": "13",
+      "xy": [
+        -192.0,
+        -64.0
+      ]
+    },
+    {
+      "id": "14",
+      "xy": [
+        -96.0,
+        -64.0
+      ]
+    },
+    {
+      "id": "15",
+      "xy": [
+        -96.0,
+        32.0
+      ]
+    },
+    {
+      "id": "16",
+      "xy": [
+        -96.0,
+        64.0
+      ]
+    }
+  ]
+}

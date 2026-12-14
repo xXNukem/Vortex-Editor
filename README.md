@@ -90,15 +90,44 @@ The aim is to provide a practical, native environment for both:
 
 ## Status
 
-Edit walls on a 2D grid, preview them with Vortex Engine’s CPU renderer and save or reopen one Vortex Editor level at a time.
+Draw walls to generate bounded floors and ceilings, place sprites on a 2D grid, preview them with Vortex Engine on CPU or GPU and save or reopen one Vortex Editor level at a time.
+
+
+## Pinned Vortex Engine revision
+
+The consolidated editor build uses Vortex Engine revision
+[`96736e304489c7b478d3372a9f0dd10977bb9981`](https://github.com/xXNukem/Vortex-Engine/commit/96736e304489c7b478d3372a9f0dd10977bb9981).
+
+The exact source revision is recorded in `VORTEX_ENGINE_REVISION`.
+Build and install Vortex from this revision before configuring the editor
+with `Vortex_DIR`. CPU and optional GPU builds use the public Vortex package.
 
 ## Build and run
 
 Use CMake 3.21+, a C++17 compiler, SDL 3.2+ with its CMake package, libpng 1.6+ with the simplified API and the pinned Dear ImGui docking submodule. CMake uses an installed nlohmann_json 3.12 package when available. Otherwise the first configure downloads version 3.12.0 and verifies its SHA-256 digest.
 
-The editor requires an installed Vortex Engine package with CPU, Core and the public `vortex/render/first_person/walls/wall_catalog.h` header. The tested engine revision is `8b8819ebe8f6f6a6c968841fa98e9c39022c81e2` on `arch-020-closure`. The following commands assume a separate [Vortex Engine](https://github.com/xXNukem/Vortex-Engine) checkout at `../VortexEngine`. Adjust the source path to match your checkout. To reuse an installation, skip the engine build and set `Vortex_DIR` to the directory containing `VortexConfig.cmake`.
+The editor requires an installed Vortex Engine package with CPU, Core, the VE-012D.2C planar and regional APIs (`extractPlanarFaces`, `planes::RegionSet::replaceFaces` and `RenderWorkers::renderWithRegions`) and the VE-011A masked wall API (`first_person::MaskedWallLayer` and `RenderWorkers::composeMaskedWalls`). Reinstall the updated engine and rebuild consumers together because the layout of `SceneStyle` changed. CPU is the default build option. The [GPU preview](docs/engine-integration.md#gpu-preview) also requires SDL 3.4+ and a Vortex package with regional GPU support. The following commands assume a separate [Vortex Engine](https://github.com/xXNukem/Vortex-Engine) checkout at `../VortexEngine`. Adjust the source path to match your checkout. To reuse an installation, skip the engine build and set `Vortex_DIR` to the directory containing `VortexConfig.cmake`.
 
-On macOS with Homebrew SDL3 and libpng (`brew install sdl3 libpng`), run these commands from the editor repository root.
+For a GPU build on macOS, run these commands from the editor repository root.
+
+```sh
+cmake -S ../VortexEngine -B build/sdk-gpu -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=OFF -DVORTEX_ENABLE_SDL3=ON -DVORTEX_ENABLE_GPU=ON
+cmake --build build/sdk-gpu --parallel
+cmake --install build/sdk-gpu --prefix "$PWD/build/gpu-package"
+cmake -S . -B build/gpu -DCMAKE_BUILD_TYPE=Release -DVORTEX_EDITOR_GPU=ON \
+  -DVortex_DIR="$PWD/build/gpu-package/lib/cmake/Vortex"
+cmake --build build/gpu --parallel
+ctest --test-dir build/gpu --output-on-failure
+./build/gpu/VortexEditor
+```
+
+Use **View → Rendering Backend** to choose Automatic, CPU or GPU without restarting.
+Automatic prefers GPU. The menu shows the selected option, device and any error.
+The viewport shows the effective backend, render size and UI frame statistics.
+The workspace remembers the choice across sessions. Levels remain portable.
+
+To build the CPU engine too on macOS with Homebrew SDL3 and libpng (`brew install sdl3 libpng`), run these commands from the editor repository root.
 
 ```sh
 git submodule update --init
@@ -141,34 +170,67 @@ Scroll over the canvas to zoom around the pointer. Drag with the middle mouse bu
 
 | Control | Action |
 | --- | --- |
-| **Wall** (`W`) | Click the first endpoint, then click the second to commit. Each pair creates one independent wall. |
-| **Select** (`V`) | Click a wall, drag its body to translate it or drag an endpoint to reshape it. Click empty space to clear the selection. |
+| **Wall** (`W`) | Click the first endpoint, then click the second to commit. Each pair is one edit. Crossings and junctions split the affected edges. |
+| **Select** (`V`) | Click a wall or face, or drag a shared vertex. Shift targets faces. Alt targets edges. Click empty space to deselect. |
 | **Snap** (`G`) | Toggle grid snapping. Choose a world interval from 1 to 128 in powers of two. The default is 32. |
 | **Escape** | Cancel the pending wall, drag or field edit. |
-| **Delete** or **Backspace** | Delete the selected wall outside text fields. |
+| **Delete** or **Backspace** | Remove the selected boundary or sprite. Legacy regions can also be deleted. |
 | **Edit → Undo / Redo** | Press Cmd+Z / Cmd+Shift+Z on macOS or Ctrl+Z / Ctrl+Shift+Z on Windows. |
 
-Green marks the selection and blue shows a preview. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. Moving a whole wall snaps the displacement to preserve its shape. Zoom changes the visual grid independently. Inspector accepts exact coordinates even with Snap enabled. Press Enter or leave a field to commit.
+Green marks the selection and blue shows a preview. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. A green ring shows the vertex or edge targeted by Wall. In legacy files dragging a wall body snaps its displacement. Zoom changes the visual grid independently. Inspector accepts exact coordinates even with Snap enabled. Press Enter or leave a field to commit.
 
-`src/walls.h` defines a wall with a stable 64-bit ID, two double-precision endpoints and a 16-bit material ID (initially 0). Edit the material number in Inspector. The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
+Automatic edges link two shared vertices. A physical wall has its own 64-bit ID and takes the active material or palette ID 0. Edit the material number in Inspector. The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
 
 ### Wall materials
 
 1. Choose **Resources → Import Texture** and pick a PNG or BMP. Each import creates one material named after the file and highlights it in green. Its new positive ID skips existing definitions and numbers already assigned to walls.
-2. Select a wall in 2D. In **Inspector**, choose a thumbnail below **Material ID** or enter a number directly. In 3D you can change the selected wall’s material and see the result as soon as the edit commits.
+2. Select a wall in 2D. In **Inspector**, choose a thumbnail or enter a number directly. In 3D you can change the selected wall’s material and see the result as soon as the edit commits.
 3. Click a Resources row to choose the active material for **Replace Image**. Replacement keeps its ID and updates every wall, floor and ceiling using it. Selecting a row alone leaves the walls unchanged. Import, replacement and assignment share the wall undo history.
 
-PNG uses libpng and composites transparency over black. SDL loads uncompressed 24/32-bit Windows BMP files with a 40-byte DIB header. Walls are opaque. Each image may use up to 16 MiB on disk, 4096 pixels per side and 4,194,304 pixels total. A level holds up to 512 definitions and 128 MiB of source bytes plus decoded RGB combined. The undo list also has a 128 MiB image budget, so large imports may shorten it.
+Import and assign a PNG as usual to make a grille or fence. Wall textures and thumbnails use a binary mask. Alpha 0–127 reveals the scene behind the wall, including sprites. Alpha 128–255 keeps the original RGB, including opaque black. The entire segment still blocks movement. Floor and ceiling textures retain their original libpng composite over black. SDL loads uncompressed 24/32-bit Windows BMP files with a 40-byte DIB header as opaque RGB.
+
+Each image may use up to 16 MiB on disk, 4096 pixels per side and 4,194,304 pixels total. A level holds up to 512 materials and 512 sprite resources. Together they may use 128 MiB for source bytes, decoded RGB and binary masks. Fractional-alpha surface images also retain the separate RGB used by planes. The undo list also has a 128 MiB image budget, so large imports may shorten it.
 
 The preview fits the full image once across a wall and once from ceiling to floor. Drawing the endpoints in reverse or viewing the other side keeps the image readable from left to right. The image stretches when its aspect ratio differs from wall length divided by 64. Use a 2:1 image for a 128-unit wall to preserve proportions.
 
 ### Floor and ceiling
 
-In **Inspector**, open **Level surfaces** below the selected wall or clear the wall selection to show the controls directly. Choose a material by thumbnail for **Floor** and **Ceiling**. Both use the Resources catalog. Select **Solid** to edit the surface’s RGB channels instead. A material with an unavailable image displays its own fallback color and retains its ID for repair.
+With **Select**, click inside the desired face and use **Inspector**. Choose a material by thumbnail for **Floor** and **Ceiling**. Both use the Resources catalog. Select **Solid** to edit the surface’s RGB channels instead. A material with an unavailable image displays its own fallback color and retains its ID for repair.
 
 **Repeat** sets one positive, finite period in world units for both surfaces. The default is 64. Each image fills a square tile aligned with the world X and Y axes, so a period of 32 fits twice as many tiles along each axis. The grid stays anchored as the camera moves. Camera zoom, UI scale and framebuffer size do not set the tile size.
 
-Press Enter or leave a numeric field to apply one edit. **Reset surfaces** restores both solid colors and the default period in one step. All changes use the same Undo/Redo history as walls. These settings apply to the entire level.
+Press Enter or leave a numeric field to apply one edit. **Reset surfaces** restores both solid colors and the default period in one step. All changes use the same Undo/Redo history as walls. Find the common period and exterior colors in **Level surfaces**.
+
+### Automatic floors and ceilings
+
+New starts with **Wall** active. Close a loop with two clicks per wall. Switch to **3D** to see its floor and ceiling. A complete divider creates two faces. A short partition stays a wall. A closed loop inside a room has its own finishes. Blue outlines show bounded faces and green highlights all boundaries of the selected face, including holes. The exterior has background colors only. Collision affects movement.
+
+- Select a vertex to edit X/Y or inspect incident edges. Moving it updates all attached geometry in one step. Ambiguous changes are rejected.
+- Select a wall and choose **Open middle third** for a passage, or **Split at midpoint** for finer control. **Make opening** keeps the dashed boundary and both faces. **Restore wall** brings back collision and the previous finish.
+- **Remove boundary** deletes the edge itself. A merge with different finishes asks for a floor and a ceiling. Cancel keeps both faces. Opening a loop to the exterior by removing an edge retires its face.
+- Try [Passage](examples/VE-012D.2EF/Passage.velevel) with the adjacent textures directory. Place the camera with **C** near (-188, -16) and drag right before entering 3D.
+
+### Drawing regions
+
+These controls apply to historical levels only.
+
+**Inspector → Global / Regions** controls the whole level. Choose **Global** only for infinite planes. Versions 1–4 open in Global and v5 keeps the saved mode. **Regions** draws only the surfaces inside your contours. The global solid colors become the lower and upper backgrounds, even if the global planes have assigned materials. Both modes keep all assignments and the shared repeat period. With no regions, the bounded view shows only backgrounds, walls and sprites. Drawing walls alone does not define the floor or ceiling. Turning off Collision only changes camera movement. Switching modes is undoable. Drawing and deleting contours leave the mode unchanged.
+
+1. Choose **Region** (`R`) in 2D. Click successive corners with Snap on or off. Click the first point or press **Enter** to close. **Backspace** removes the last draft point and **Escape** cancels. A rejected contour stays editable in red. Only a successful close creates a region and returns to Select.
+2. With **Select** (`V`), click inside a region. Drag inside to move it, or drag a square vertex handle. Walls and sprites have priority. Hold **Shift** to target regions alone. A shared boundary belongs to the lowest region ID. **Delete** removes the selection.
+3. In Inspector, edit X/Y in 2D. **Split** inserts a midpoint after that vertex, updating both owners of a shared edge in one edit. **Remove** deletes one vertex if the resulting set is valid. Invalid edits leave the saved geometry and undo history intact.
+4. Choose **Floor** and **Ceiling** materials or solid colors on the selected region. Switch to **3D** to inspect changes. **Level surfaces** controls the common period and background colors.
+
+Draw one simple convex or concave contour per region, in either direction. Regions can touch at vertices or share whole edges. Subdivide both sides at every junction. Holes, crossings, overlaps, nested contours, partial edges and unpaired T junctions are rejected. Contours never add or move walls and never block the camera.
+
+### Sprites
+
+1. Choose **Resources → Import Sprite** and select a PNG. The highlighted sprite row is the active resource. **Replace PNG** changes the image for all its instances and preserves their IDs.
+2. In 2D, choose **Sprite** (`S`). The marker follows the cursor with the current Snap interval. Click once per instance. **Escape** or **Select** (`V`) ends placement.
+3. Click or drag a marker with **Select**. A wall endpoint takes priority, followed by the nearest sprite center and then a wall body. For overlapping markers, expand **Instances** under the active resource to select a specific ID. **Delete** or **Backspace** removes the selection in 2D.
+4. In **Inspector**, choose the resource and edit X, Y, Z, Height, Flip X or Flip Y. Press Enter or leave a numeric field to apply it. Z is the bottom edge in world units above the floor, initially 0. Height defaults to 32. The 2D marker stays a fixed UI size. In 3D, sprites face the camera and keep the PNG aspect ratio. They have no collision or game behavior.
+
+The sprite importer keeps straight RGB and converts alpha 0–127 to transparent and 128–255 to opaque. Opaque black stays visible. Thumbnails use the same binary mask. Each drag, property edit, import or replacement participates in the existing undo history.
 
 ### 3D preview
 
@@ -184,7 +246,7 @@ The blue marker on the 2D map shows the shared 3D position, facing direction and
 
 Placement uses the exact map position, independent of wall snapping. **Select** (`V`) and **Wall** (`W`) resume geometry editing. Switching views preserves the preview camera. **Center** only affects the 2D map. Camera movement and collision settings stay out of undo history and `.velevel` files.
 
-To validate the preview, draw four walls around a rectangle, assign a different material number to one side and switch to 3D. Walk diagonally into a wall and then a corner. Disable collision, cross a wall and check the marker in 2D. Drag to place the camera back inside, switch to 3D and verify the direction. Release the pointer, resize and redock the panel, then return to 2D. Move a wall, revisit 3D and compare undo and redo. Save, reopen and check the same geometry. Check focus loss and Escape on each target platform. See [CPU preview integration](docs/engine-integration.md#cpu-preview) for the rendering path and limits.
+To validate the preview, draw four walls around a rectangle, assign a different material number to one side and switch to 3D. Walk diagonally into a wall and then a corner. Disable collision, cross a wall and check the marker in 2D. Drag to place the camera back inside, switch to 3D and verify the direction. Release the pointer, resize and redock the panel, then return to 2D. Move a wall, revisit 3D and compare undo and redo. Save, reopen and check the same geometry. Check focus loss and Escape on each target platform. See [preview integration](docs/engine-integration.md#cpu-preview) for the rendering path and limits.
 
 ### Level documents
 
@@ -195,18 +257,33 @@ To validate the preview, draw four walls around a rectangle, assign a different 
 | Save | Cmd+S / Ctrl+S | Write to the active path or ask for one on first save. |
 | Save As | Cmd+Shift+S / Ctrl+Shift+S | Save a copy and use its path for subsequent saves. |
 
-The window title shows the file name and an asterisk when committed walls, materials or level surfaces differ from the last save or load. Undo, redo and manual edits can return the level to its saved state. Saving preserves selection, history and camera. New and successful Open clear the selection, unfinished operations and history.
+The window title shows the file name and an asterisk when committed walls, materials, level surfaces, regions, sprite resources or instances differ from the last save or load. Undo, redo and manual edits can return the level to its saved state. Saving preserves selection, history and camera. New and successful Open clear the selection, unfinished operations and history.
 
 Before New, Open, Exit or a window close, **Save** writes pending changes before continuing, **Don't Save** continues without writing, and **Cancel** stays in the editor. Cancelling a file dialog or failing to save stops the pending action. If Open fails, the current level remains available even after **Don't Save**. The editor displays errors in a modal dialog.
 
-#### Vortex Editor Level v3
+#### Vortex Editor Level v6
 
-`.velevel` is an editor-only UTF-8 JSON working format. It imposes no file requirements on Vortex Engine or games. Opening a v1 file preserves all wall data and starts with an empty catalog. Version 2 also preserves the material catalog and relative image references. Both older versions start with solid floor and ceiling colors and a 64-unit period. Only explicit saves write v3. This example shares a material between a wall and the floor.
+New levels save as v6. Keep the adjacent `textures` directory with the file. See the [reconstruction contract](docs/engine-integration.md#automatic-geometry) for IDs, anchors and validation.
+
+Opening v1–v5 keeps the legacy tools and surfaces. Save retains the original format when it can represent every edit. Newer historical features require confirmation to write v5. **File → Migrate to automatic copy** previews the counts and creates a new v6 file at an unused path. Cancel leaves the original session intact. Migration makes every closed face finite. Explicit contours, including inactive ones, supply finishes first. Remaining faces use global finishes in Global mode or the regional defaults. Resolve overlapping physical walls before converting. The copy requires a destination supporting hard links for exclusive publication.
+
+#### Vortex Editor Level v5
+
+`.velevel` is an editor-only UTF-8 JSON working format. It imposes no file requirements on Vortex Engine or games. Opening a v1 file preserves all wall data and starts with an empty catalog. Version 2 also preserves the material catalog and relative image references. Both older versions start with solid floor and ceiling colors and a 64-unit period. Version 3 preserves the global surfaces. Versions 1–3 open with no sprites. Versions 1–4 open in Global mode with no regions. Only explicit saves write v5. This example shares a material between a wall and the floor.
 
 ```json
 {
   "format": "Vortex Editor Level",
-  "version": 3,
+  "version": 5,
+  "surfaceMode": "regions",
+  "regions": [
+    {
+      "id": "1",
+      "contour": [[-64, -64], [64, -64], [64, 128], [-64, 128]],
+      "floor": {"material": 7, "color": [94, 103, 111]},
+      "ceiling": {"material": null, "color": [62, 77, 95]}
+    }
+  ],
   "planes": {
     "floor": {"material": 7, "color": [69, 74, 79]},
     "ceiling": {"material": null, "color": [41, 52, 69]},
@@ -214,6 +291,12 @@ Before New, Open, Exit or a window close, **Save** writes pending changes before
   },
   "materials": [
     {"id": 7, "name": "Brick", "texture": "textures/0123456789abcdef0123456789abcdef.png", "fallback": [192, 202, 177]}
+  ],
+  "spriteResources": [
+    {"id": 1, "name": "Sign", "texture": "textures/abcdef0123456789abcdef0123456789.png"}
+  ],
+  "sprites": [
+    {"id": "1", "resource": 1, "x": -16, "y": 32, "z": 0, "height": 32, "flipX": false, "flipY": false}
   ],
   "walls": [
     {"id": "9007199254740993", "a": [-32.25, 0], "b": [64, 128], "material": 7}
@@ -223,9 +306,13 @@ Before New, Open, Exit or a window close, **Save** writes pending changes before
 
 `walls` may be empty. Each ID is a unique positive unsigned 64-bit integer encoded as a decimal string without leading zeros to preserve every bit. Endpoints are world-space [x, y] pairs written with round-trip double precision. Their distance must be finite and positive. Material IDs are integers from 0 to 65535. Undefined wall material numbers keep the previous eight-color palette. All versions reject malformed JSON, missing, duplicate or extra fields and invalid walls. Unsupported versions are rejected. Lengths, camera, workspace settings and undo history stay outside the file.
 
-Versions 2 and 3 require a `materials` array, which may be empty. Each definition has a unique 16-bit ID, a nonempty UTF-8 name up to 255 bytes, three integer fallback channels (0–255) and a relative image path. Paths use `textures/`, 32 lowercase hexadecimal digits and `.png` or `.bmp`. Invalid definitions and paths fail the load. Missing or unreadable images keep their references and use their fallback colors. Select the affected entry in Resources and use **Replace Image** to repair it.
+Versions 2–5 require a `materials` array, which may be empty. Each definition has a unique 16-bit ID, a nonempty UTF-8 name up to 255 bytes, three integer fallback channels (0–255) and a relative image path. Paths use `textures/`, 32 lowercase hexadecimal digits and `.png` or `.bmp`. Invalid definitions and paths fail the load. Missing or unreadable images keep their references and use their fallback colors. Select the affected entry in Resources and use **Replace Image** to repair it.
 
-Version 3 requires `planes` with `floor`, `ceiling` and a shared finite `repeat` greater than zero. Each surface stores a solid `color` as three integers from 0 to 255 and a `material` set to an existing catalog ID or `null` for solid color. ID 0 is distinct from `null`. The solid color is retained while a material is assigned. The example uses the default solid colors.
+Versions 3–5 require `planes` with `floor`, `ceiling` and a shared finite `repeat` greater than zero. Each surface stores a solid `color` as three integers from 0 to 255 and a `material` set to an existing catalog ID or `null` for solid color. ID 0 is distinct from `null`. The solid color is retained while a material is assigned. The example uses the default solid colors.
+
+Versions 4–5 require `spriteResources` and `sprites` arrays, both allowed to be empty. Sprite resource IDs are unique integers from 1 to 65535, independent of material IDs. Names follow the material rules and references must use the relative PNG path pattern. Each instance has its own unique positive 64-bit decimal string ID, independent of wall IDs, and must reference a defined sprite resource. Coordinates and height are finite doubles, height must be positive, the top must be finite and both flips must be booleans. A missing or unreadable PNG leaves the resource and instances editable. Resources marks it missing, the map draws a cross and the preview skips it until repaired with **Replace PNG**.
+
+Version 5 requires `surfaceMode` (`"global"` or `"regions"`) and a `regions` array, possibly empty. Each region has a unique positive 64-bit decimal string ID, a `contour` of ordered double-precision XY pairs with implicit closure and two surfaces using the same schema as global planes. The editor validates all references and submits the complete set to Vortex in ascending ID order, even in Global mode. Only authoring data is serialized.
 
 **Move the level and its sibling `textures/` folder together.** Import retains the original bytes in memory. Save and Save As copy available images before publishing the level. Existing files must match exactly. A conflicting file stops the save. Replacements use fresh names, so older levels and the source images remain intact. Failed saves attempt to remove only newly created files. Old images can remain in the folder because other levels may still reference them.
 

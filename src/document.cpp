@@ -25,24 +25,24 @@ void require(bool ok, const char* message) {
 
 Point2D point(const Json& value) {
     require(value.is_array() && value.size() == 2 && value[0].is_number() && value[1].is_number(),
-            "Each endpoint needs two numeric coordinates.");
+            "Each point needs two numeric coordinates.");
     return {value[0].get<double>(), value[1].get<double>()};
 }
 
-WallId wallId(const Json& value) {
-    require(value.is_string(), "Wall IDs must be decimal strings.");
+std::uint64_t objectId(const Json& value) {
+    require(value.is_string(), "Object IDs must be decimal strings.");
     const auto& text = value.get_ref<const std::string&>();
-    WallId id = 0;
+    std::uint64_t id = 0;
     const auto end = text.data() + text.size();
     const auto result = std::from_chars(text.data(), end, id);
     require(result.ec == std::errc{} && result.ptr == end && text.front() != '0',
-            "Invalid wall ID. Use a positive 64-bit integer without leading zeros.");
+            "Invalid object ID. Use a positive 64-bit integer without leading zeros.");
     return id;
 }
 
-std::uint16_t materialId(const Json& value) {
+std::uint16_t catalogId(const Json& value) {
     require(value.is_number_unsigned() && value.get<std::uint64_t>() <= UINT16_MAX,
-            "Material ID must be an integer from 0 to 65535.");
+            "Catalog ID must be an integer from 0 to 65535.");
     return value.get<std::uint16_t>();
 }
 
@@ -60,7 +60,7 @@ PlaneSurface readPlane(const Json& item) {
     require(item.size() == 2 && item.contains("material") && item.contains("color"),
             "Expected a plane material and a solid color.");
     PlaneSurface plane{{}, color(item["color"])};
-    if (!item["material"].is_null()) plane.material = materialId(item["material"]);
+    if (!item["material"].is_null()) plane.material = catalogId(item["material"]);
     return plane;
 }
 
@@ -70,7 +70,7 @@ Json encodePlane(const PlaneSurface& plane) {
             {"color", {rgb.r, rgb.g, rgb.b}}};
 }
 
-void readMaterials(const Json& items, Materials& materials, const fs::path& directory) {
+void readMaterials(const Json& items, Materials& materials) {
     require(items.is_array() && items.size() <= maxMaterials, "Expected up to 512 materials.");
     for (const auto& item : items) {
         require(item.size() == 4 && item.contains("id") && item.contains("name") &&
@@ -78,27 +78,124 @@ void readMaterials(const Json& items, Materials& materials, const fs::path& dire
         Material material{item["name"].get<std::string>(), item["texture"].get<std::string>(),
                           color(item["fallback"]), {}};
         require(material.valid(), "Invalid material name or relative texture path.");
-        require(materials.emplace(materialId(item["id"]), std::move(material)).second, "Duplicate material ID.");
+        require(materials.emplace(catalogId(item["id"]), std::move(material)).second, "Duplicate material ID.");
     }
+}
 
+void readSprites(const Json& root, LevelDocument& document) {
+    const auto& resources = root["spriteResources"];
+    require(resources.is_array() && resources.size() <= maxSpriteResources, "Expected up to 512 sprite resources.");
+    for (const auto& item : resources) {
+        require(item.size() == 3 && item.contains("id") && item.contains("name") && item.contains("texture"),
+                "Invalid sprite resource fields.");
+        const auto id = catalogId(item["id"]);
+        SpriteResource resource{item["name"].get<std::string>(), item["texture"].get<std::string>(), {}};
+        require(id && resource.valid(), "Invalid sprite ID, name or relative PNG path.");
+        require(document.spriteResources.emplace(id, std::move(resource)).second, "Duplicate sprite resource ID.");
+    }
+    require(root["sprites"].is_array(), "Expected an array of sprites.");
+    for (const auto& item : root["sprites"]) {
+        require(item.size() == 8 && item.contains("id") && item.contains("resource") &&
+                item.at("x").is_number() && item.at("y").is_number() &&
+                item.at("z").is_number() && item.at("height").is_number() &&
+                item.at("flipX").is_boolean() && item.at("flipY").is_boolean(), "Invalid sprite fields.");
+        SpriteObject sprite{objectId(item["id"]), catalogId(item["resource"]),
+                            {item["x"].get<double>(), item["y"].get<double>()},
+                            item["z"].get<double>(), item["height"].get<double>(),
+                            item["flipX"].get<bool>(), item["flipY"].get<bool>()};
+        require(sprite.valid(document.spriteResources), "Expected an existing sprite resource and positive height.");
+        require(document.sprites.emplace(sprite.id, sprite).second, "Duplicate sprite instance ID.");
+    }
+}
+
+template<class Catalog>
+void loadImages(Catalog& items, const fs::path& directory, bool sprite, std::size_t& total) {
     std::map<std::string, std::shared_ptr<const TextureImage>> loaded;
-    std::size_t total = 0;
-    for (auto& entry : materials) {
-        auto& material = entry.second;
-        const auto path = directory / material.reference;
-        auto [it, first] = loaded.try_emplace(material.reference);
+    for (auto& entry : items) {
+        auto& resource = entry.second;
+        const auto path = directory / resource.reference;
+        auto [it, first] = loaded.try_emplace(resource.reference);
         if (first) {
             try {
                 if (!fs::is_symlink(path.parent_path()) && !fs::is_symlink(path))
-                    it->second = loadImage(path);
+                    it->second = loadImage(path, sprite);
             } catch (const std::runtime_error&) {
-                // A missing or unreadable image keeps its reference and fallback.
+                // A missing or unreadable image keeps its reference.
             }
         }
-        material.image = it->second;
-        if (material.image) total += material.image->size();
+        resource.image = it->second;
+        if (resource.image) total += resource.image->size();
         require(total <= maxImageBytes, "Level images exceed 128 MiB.");
     }
+}
+
+void readDrawing(const Json& root, LevelDocument& level) {
+    using namespace authoring;
+    const auto& next = root.at("next");
+    require(next.size() == 5 && root.at("vertices").is_array() && root.at("edges").is_array() &&
+            root.at("faces").is_array(), "Missing or unexpected drawing fields.");
+    const auto counter = [&](const char* name) {
+        const auto& value = next.at(name);
+        return value == "0" ? std::uint64_t{0} : objectId(value);
+    };
+    level.next = {counter("vertex"), counter("edge"), counter("wall"), counter("face")};
+    level.nextSprite = counter("sprite");
+    Network net;
+    Vertical vertical;
+    std::map<RegionId, Face> cards;
+    for (const auto& v : root.at("vertices")) {
+        require(v.size() == 2 && net.vertices.emplace(objectId(v.at("id")), point(v.at("xy"))).second,
+                "Invalid or duplicate vertex.");
+    }
+    for (const auto& e : root.at("edges")) {
+        require(e.size() == 4, "Invalid edge.");
+        const auto id = objectId(e.at("id"));
+        net.edges.push_back({id, objectId(e.at("a")), objectId(e.at("b"))});
+        const auto& wall = e.at("wall");
+        if (wall.is_null()) continue;
+        require(wall.size() == 4 && wall.at("active").is_boolean(), "Invalid wall.");
+        vertical.panels.emplace(id, Panel{objectId(wall.at("id")), objectId(wall.at("support")),
+                                          catalogId(wall.at("material")), wall.at("active").get<bool>()});
+    }
+    for (const auto& item : root.at("faces")) {
+        const auto& a = item.at("anchor");
+        require(item.size() == 4 && a.size() == 2, "Invalid face.");
+        Face card{{objectId(a.at("edge")), objectId(a.at("from"))},
+                  readPlane(item.at("floor")), readPlane(item.at("ceiling"))};
+        require(cards.emplace(objectId(item.at("id")), card).second, "Duplicate face ID.");
+    }
+    restoreDrawing(level, std::move(net), std::move(vertical), std::move(cards));
+}
+
+void encodeDrawing(Json& root, const LevelDocument& level) {
+    require(level.walls.empty() && level.regions.empty() && level.planes.mode == SurfaceMode::Regions,
+            "Cannot combine automatic and legacy geometry.");
+    const auto& drawing = *level.automatic;
+    const auto& next = level.next;
+    using std::to_string;
+    root["next"] = {{"vertex", to_string(next.vertex)}, {"edge", to_string(next.edge)},
+                    {"wall", to_string(next.wall)}, {"face", to_string(next.face)},
+                    {"sprite", to_string(level.nextSprite)}};
+    auto& vertices = root["vertices"] = Json::array();
+    auto& edges = root["edges"] = Json::array();
+    auto& faces = root["faces"] = Json::array();
+    for (const auto& [id,p] : drawing.network->vertices)
+        vertices.push_back({{"id", to_string(id)}, {"xy", {p.x,p.y}}});
+    for (auto edge : drawing.network->edges) {
+        Json wall;
+        const auto found = drawing.vertical->panels.find(edge.id);
+        if (found != drawing.vertical->panels.end()) {
+            const auto& panel = found->second;
+            wall = {{"id", to_string(panel.id)}, {"support", to_string(panel.support)},
+                    {"material", panel.material}, {"active", panel.active}};
+        }
+        edges.push_back({{"id", to_string(edge.id)}, {"a", to_string(edge.a)},
+                         {"b", to_string(edge.b)}, {"wall", std::move(wall)}});
+    }
+    for (const auto& [id,card] : drawing.faces)
+        faces.push_back({{"id", to_string(id)}, {"anchor", {{"edge", to_string(card.anchor.edge)},
+                         {"from", to_string(card.anchor.from)}}}, {"floor", encodePlane(card.floor)},
+                         {"ceiling", encodePlane(card.ceiling)}});
 }
 
 LevelDocument decode(const std::string& bytes, const fs::path& directory) {
@@ -107,7 +204,7 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
     std::vector<std::set<std::string>> keys;
     using Event = Json::parse_event_t;
     auto check = [&](int depth, Event event, Json& value) {
-        require(depth <= 4, "Unexpected nesting in level file.");
+        require(depth <= 5, "Unexpected nesting in level file.");
         if (event == Event::object_start) keys.emplace_back();
         if (event == Event::key)
             require(keys.back().insert(value.get<std::string>()).second, "Duplicate JSON field.");
@@ -118,21 +215,24 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
     require(root.contains("format") && root["format"] == format, "Expected a Vortex Editor Level file.");
     require(root.contains("version") && root["version"].is_number_unsigned() &&
             root["version"] >= 1 && root["version"] <= LevelDocument::version,
-            "Missing or unsupported level version. This editor supports versions 1 to 3.");
+            "Missing or unsupported level version. This editor supports versions 1 to 6.");
     const auto version = root["version"].get<unsigned>();
-    const auto fieldCount = version == 1 ? 3u : version == 2 ? 4u : 5u;
-    require(root.size() == fieldCount && root.contains("walls") && root["walls"].is_array() &&
-            (version < 2 || root.contains("materials")) && (version < 3 || root.contains("planes")),
+    const auto fieldCount = version < 4 ? version + 2 : version == 4 ? 7u : version == 5 ? 9u : 10u;
+    require(root.size() == fieldCount && (version == 6 || (root.contains("walls") && root["walls"].is_array())) &&
+            (version < 2 || root.contains("materials")) && (version < 3 || root.contains("planes")) &&
+            (version < 4 || (root.contains("spriteResources") && root.contains("sprites"))) &&
+            (version != 5 || (root.contains("surfaceMode") && root.contains("regions"))),
             "Missing or unexpected level fields.");
     LevelDocument document;
-    for (const auto& item : root["walls"]) {
+    if (version < 6) document.legacyVersion = version;
+    if (version < 6) for (const auto& item : root["walls"]) {
         require(item.size() == 4 && item.contains("id") && item.contains("material") &&
                 item.contains("a") && item.contains("b"), "Missing or unexpected wall fields.");
-        Wall wall{wallId(item["id"]), point(item["a"]), point(item["b"]), materialId(item["material"])};
+        Wall wall{objectId(item["id"]), point(item["a"]), point(item["b"]), catalogId(item["material"])};
         require(wall.valid(), "Wall endpoints must be distinct and have a finite distance.");
         require(document.walls.emplace(wall.id, wall).second, "Duplicate wall ID.");
     }
-    if (version >= 2) readMaterials(root["materials"], document.materials, directory);
+    if (version >= 2) readMaterials(root["materials"], document.materials);
     if (version >= 3) {
         const auto& planes = root["planes"];
         require(planes.size() == 3 && planes.contains("floor") && planes.contains("ceiling") &&
@@ -140,6 +240,28 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
         document.planes = {readPlane(planes["floor"]), readPlane(planes["ceiling"]), planes["repeat"].get<double>()};
         require(document.planes.valid(document.materials), "Use existing plane materials and a positive finite repeat period.");
     }
+    if (version >= 4) readSprites(root, document);
+    if (version == 6) {
+        readDrawing(root, document);
+    } else if (version < 5) {
+        // Older files only had infinite planes, including files without a planes block.
+        document.planes.mode = SurfaceMode::Global;
+    } else {
+        const auto& mode = root["surfaceMode"];
+        require(mode == "global" || mode == "regions", "Expected global or regions surface mode.");
+        document.planes.mode = mode == "regions" ? SurfaceMode::Regions : SurfaceMode::Global;
+        require(root["regions"].is_array(), "Expected an array of regions.");
+        for (const auto& item : root["regions"]) {
+            require(item.size() == 4 && item.contains("id") && item.at("contour").is_array() &&
+                    item.contains("floor") && item.contains("ceiling"), "Invalid region fields.");
+            Region region{{}, readPlane(item["floor"]), readPlane(item["ceiling"])};
+            for (const auto& vertex : item["contour"]) region.contour.push_back(point(vertex));
+            require(document.regions.emplace(objectId(item["id"]), std::move(region)).second, "Duplicate region ID.");
+        }
+    }
+    std::size_t total = 0;
+    loadImages(document.materials, directory, false, total);
+    loadImages(document.spriteResources, directory, true, total);
     return document;
 }
 
@@ -161,16 +283,51 @@ std::string encode(const LevelDocument& document) {
         materials.push_back({{"id", id}, {"name", material.name}, {"texture", material.reference},
                              {"fallback", {rgb.r, rgb.g, rgb.b}}});
     }
+    Json resources = Json::array(), sprites = Json::array();
+    require(document.spriteResources.size() <= maxSpriteResources, "Too many sprite resources.");
+    for (const auto& [id, resource] : document.spriteResources) {
+        require(id && resource.valid(), "Cannot save an invalid sprite resource.");
+        if (resource.image) total += resource.image->size();
+        require(total <= maxImageBytes, "Level images exceed 128 MiB.");
+        resources.push_back({{"id", id}, {"name", resource.name}, {"texture", resource.reference}});
+    }
+    for (const auto& [id, sprite] : document.sprites) {
+        require(id == sprite.id && sprite.valid(document.spriteResources), "Cannot save an invalid sprite.");
+        sprites.push_back({{"id", std::to_string(id)}, {"resource", sprite.resource},
+                           {"x", sprite.position.x}, {"y", sprite.position.y}, {"z", sprite.z},
+                           {"height", sprite.height}, {"flipX", sprite.flipX}, {"flipY", sprite.flipY}});
+    }
+    Json regions = Json::array();
+    for (const auto& [id, region] : document.regions) {
+        Json contour = Json::array();
+        for (auto vertex : region.contour) contour.push_back({vertex.x, vertex.y});
+        regions.push_back({{"id", std::to_string(id)}, {"contour", std::move(contour)},
+                           {"floor", encodePlane(region.floor)}, {"ceiling", encodePlane(region.ceiling)}});
+    }
     const auto& planes = document.planes;
     require(planes.valid(document.materials), "Cannot save invalid level planes.");
-    return Json{{"format", format}, {"version", LevelDocument::version},
-                {"planes", {{"floor", encodePlane(planes.floor)}, {"ceiling", encodePlane(planes.ceiling)},
-                            {"repeat", planes.repeat}}},
-                {"walls", std::move(walls)}, {"materials", std::move(materials)}}.dump(2) + "\n";
+    const auto version = saveVersion(document);
+    Json root{{"format", format}, {"version", version}};
+    if (document.automatic) encodeDrawing(root, document);
+    else root["walls"] = std::move(walls);
+    if (version == 5) {
+        root["surfaceMode"] = planes.mode == SurfaceMode::Regions ? "regions" : "global";
+        root["regions"] = std::move(regions);
+    }
+    if (version >= 2) root["materials"] = std::move(materials);
+    if (version >= 3)
+        root["planes"] = {{"floor", encodePlane(planes.floor)}, {"ceiling", encodePlane(planes.ceiling)},
+                          {"repeat", planes.repeat}};
+    if (version >= 4) {
+        root["spriteResources"] = std::move(resources);
+        root["sprites"] = std::move(sprites);
+    }
+
+    return root.dump(2) + "\n";
 }
 } // namespace
 
-LevelDocument readDocument(const fs::path& path) {
+static LevelDocument readLevel(const fs::path& path) {
     require(fs::is_regular_file(path), "Cannot find or open the level file.");
     std::ifstream input(path, std::ios::binary);
     require(input.is_open(), "Cannot open the level for reading.");
@@ -183,6 +340,16 @@ LevelDocument readDocument(const fs::path& path) {
     } catch (const Json::exception& error) {
         throw std::runtime_error(std::string("Invalid level JSON. ") + error.what());
     }
+}
+
+LevelDocument readDocument(const fs::path& path) {
+    auto level = readLevel(path);
+    validateRegions(level);
+    return level;
+}
+
+void openDocument(const fs::path& path, WallEditor& editor) {
+    editor.reset(readLevel(path)); // Prepare and validate once, before replacing the workspace.
 }
 
 namespace {
@@ -214,36 +381,71 @@ bool sameFile(const fs::path& path, const std::string& bytes) {
 }
 } // namespace
 
-void writeDocument(const fs::path& path, const LevelDocument& document) {
+static void writeLevel(const fs::path& path, const LevelDocument& document, bool exclusive = false) {
+    require(!fs::is_symlink(path), "Cannot replace a symbolic link.");
     const auto bytes = encode(document);
     const auto temp = path.parent_path() / (".ve-" + std::to_string(std::random_device{}()) + ".tmp");
     // Immutable images first. Publish the new level only when every copy is complete.
     std::vector<fs::path> created;
-    created.reserve(document.materials.size() + 1);
+    created.reserve(document.materials.size() + document.spriteResources.size() + 1);
     try {
-        for (const auto& entry : document.materials) {
-            const auto& material = entry.second;
-            if (!material.image) continue;
-            auto dest = path.parent_path() / material.reference;
+        auto writeImage = [&](const auto& resource) {
+            if (!resource.image) return;
+            auto dest = path.parent_path() / resource.reference;
             require(!fs::is_symlink(dest.parent_path()) && !fs::is_symlink(dest),
                     "Cannot save textures through symbolic links.");
             if (fs::exists(dest)) {
-                require(sameFile(dest, material.image->bytes),
+                require(sameFile(dest, resource.image->bytes),
                         "A texture file has changed. Replace its image or save in a different folder.");
-                continue;
+                return;
             }
             fs::create_directory(dest.parent_path());
-            writeNew(dest, material.image->bytes);
+            writeNew(dest, resource.image->bytes);
             created.push_back(std::move(dest));
-        }
+        };
+        for (const auto& entry : document.materials) writeImage(entry.second);
+        for (const auto& entry : document.spriteResources) writeImage(entry.second);
         writeNew(temp, bytes);
         created.push_back(temp);
         std::error_code error;
-        fs::rename(temp, path, error);
+        if (exclusive) {
+            fs::create_hard_link(temp, path, error); // Atomic create without clobbering an existing name.
+            if (!error) {
+                std::error_code ignored;
+                fs::remove(temp, ignored);
+            }
+        } else fs::rename(temp, path, error);
         if (error) throw std::runtime_error("Cannot replace the level file. " + error.message());
     } catch (...) {
         std::error_code ignored;
         for (const auto& file : created) fs::remove(file, ignored);
         throw;
     }
+}
+
+void writeDocument(const fs::path& path, const LevelDocument& document) {
+    validateRegions(document);
+    writeLevel(path, document);
+}
+
+void saveDocument(const fs::path& path, const WallEditor& editor) {
+    writeLevel(path, editor.document()); // The committed contours are already validated.
+}
+
+void writeMigrationCopy(const fs::path& path, const LevelDocument& migrated) {
+    require(bool(migrated.automatic), "Expected an automatic level.");
+    require(!fs::exists(path), "Choose a new file for the migrated copy.");
+    writeLevel(path, migrated, true);
+}
+
+unsigned saveVersion(const LevelDocument& level) {
+    if (level.automatic) return LevelDocument::version;
+    const auto version = level.legacyVersion;
+    require(version >= 1 && version <= 5, "Invalid historical version.");
+    LevelPlanes initial;
+    initial.mode = SurfaceMode::Global;
+    if (level.planes.mode != SurfaceMode::Global || !level.regions.empty() ||
+        (version < 2 && !level.materials.empty()) || (version < 3 && !(level.planes == initial)) ||
+        (version < 4 && (!level.sprites.empty() || !level.spriteResources.empty()))) return 5;
+    return version;
 }
