@@ -3,6 +3,7 @@
 #include <SDL3/SDL_render.h>
 #include <vortex/core/geometry/slide.h>
 #include <vortex/core/math/constants.h>
+#include <vortex/render/first_person/render_workers.h>
 #include <vortex/render/first_person/scene_renderer.h>
 
 #include <cstdint>
@@ -40,10 +41,13 @@ struct Preview3D {
     bool update(const WallEditor& editor, SDL_Renderer* renderer, int width, int height);
 
 private:
+    // The UI thread serializes renders. Keep the non-movable pool across frames.
+    std::unique_ptr<vortex::first_person::RenderWorkers> workers_;
     std::vector<vortex::Segment> segments_;
     bool autoFrame_ = true;
     std::uint64_t geometryRevision_ = 0;
     std::uint64_t renderedRevision_ = 0;
+    std::uint64_t materialRevision_ = 0;
     vortex::CameraPose rendered_;
 };
 

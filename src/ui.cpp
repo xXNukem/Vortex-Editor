@@ -30,8 +30,10 @@ void pollEvents(SDL_Window* window, Workspace& workspace) {
     const auto id = SDL_GetWindowID(window);
     auto& preview = workspace.preview;
     while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_EVENT_RENDER_DEVICE_RESET && event.render.windowID == id)
+        if (event.type == SDL_EVENT_RENDER_DEVICE_RESET && event.render.windowID == id) {
             preview.texture.reset();
+            workspace.thumbnails.clear();
+        }
         if (preview.captured && event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == id) {
             preview.mouseDelta += event.motion.xrel;
             continue; // Relative look motion must not move ImGui's pointer.
@@ -92,6 +94,7 @@ void renderFrame(SDL_Renderer* renderer) {
 void shutdownUI(Workspace& workspace) {
     workspace.preview.release(workspace.window);
     workspace.preview = {};
+    workspace.thumbnails.clear();
     ImGuiIO& io = ImGui::GetIO();
     if (io.BackendRendererUserData) ImGui_ImplSDLRenderer3_Shutdown();
     if (io.BackendPlatformUserData) ImGui_ImplSDL3_Shutdown();

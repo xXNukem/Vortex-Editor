@@ -85,6 +85,47 @@ void checkFormat(const fs::path& dir) {
     invalid(prefix + R"({"id":"9","a":[1,2],"b":[0,0]}]})");
 }
 
+void checkPlaneFormat(const fs::path& dir) {
+    const auto path = dir / "planes.velevel";
+    const std::string prefix = R"({"format":"Vortex Editor Level","version":3,"walls":[],"materials":[],)";
+    const std::string surface = R"({"material":null,"color":[1,2,3]})";
+    auto parse = [&](const std::string& floor, const std::string& repeat) {
+        std::ofstream(path) << prefix << R"("planes":{"floor":)" << floor << R"(,"ceiling":)"
+                            << surface << R"(,"repeat":)" << repeat << "}}";
+        return readDocument(path);
+    };
+    CHECK(parse(surface, "0.25").planes.repeat == .25);
+    for (auto value : {"0", "-1", "null", "true", "1e500", "NaN", "1e-500", "\"64\""})
+        rejects([&] { parse(surface, value); });
+    for (auto id : {"0", "-1", "65536", "1.5", "false"})
+        rejects([&] { parse(std::string(surface).replace(surface.find("null"), 4, id), "64"); });
+    for (auto rgb : {"[1,2]", "[1,2,256]", "[1,-1,2]", "[0.5,2,3]", "null"})
+        rejects([&] { parse(std::string(surface).replace(surface.find("["), 7, rgb), "64"); });
+    std::ofstream(path) << prefix << R"("planes":{"repeat":64}})";
+    rejects([&] { readDocument(path); });
+
+    LevelDocument level;
+    level.planes.ceiling.color = {255, 0, 3};
+    level.planes.repeat = std::nextafter(64., 65.);
+    writeDocument(path, level);
+    WallEditor editor;
+    editor.reset(readDocument(path));
+    CHECK(editor.document().planes == level.planes && !editor.dirty());
+    for (double period : {0., -1., double(INFINITY), double(NAN)}) {
+        auto invalid = level;
+        invalid.planes.repeat = period;
+        CHECK(!editor.setPlanes(invalid.planes));
+        rejects([&] { writeDocument(path, invalid); });
+    }
+    CHECK(!editor.dirty() && !editor.canUndo() && readDocument(path).planes == level.planes);
+    CHECK(editor.setPlanes({}) && editor.dirty());
+    CHECK(editor.setPlanes(level.planes) && !editor.dirty());
+    editor.undo();
+    CHECK(editor.dirty() && editor.document().planes == LevelPlanes{});
+    editor.redo();
+    CHECK(!editor.dirty());
+}
+
 void checkHistory() {
     WallEditor editor;
     CHECK(!editor.dirty() && editor.walls().empty());
@@ -219,6 +260,7 @@ int main() {
     try {
         TempDirectory directory;
         checkFormat(directory.path);
+        checkPlaneFormat(directory.path);
         checkHistory();
         checkWorkflow(directory.path);
     } catch (const std::exception& e) {

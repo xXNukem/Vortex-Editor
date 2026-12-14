@@ -1,6 +1,57 @@
 {
   "format": "Vortex Editor Level",
-  "version": 1,
+  "materials": [
+    {
+      "fallback": [
+        224,
+        138,
+        105
+      ],
+      "id": 1,
+      "name": "wired_wall_1",
+      "texture": "textures/285d869e85be281cce101cdac765cb99.png"
+    },
+    {
+      "fallback": [
+        116,
+        194,
+        161
+      ],
+      "id": 2,
+      "name": "industrial_floor_1",
+      "texture": "textures/3a267eb33f0b8a15acecf2b4fbb9537b.png"
+    },
+    {
+      "fallback": [
+        224,
+        193,
+        122
+      ],
+      "id": 3,
+      "name": "industrial_ceiling_2",
+      "texture": "textures/075596809178f6e1752a210f1e8865b9.png"
+    }
+  ],
+  "planes": {
+    "ceiling": {
+      "color": [
+        41,
+        52,
+        69
+      ],
+      "material": 3
+    },
+    "floor": {
+      "color": [
+        69,
+        74,
+        79
+      ],
+      "material": 2
+    },
+    "repeat": 64.0
+  },
+  "version": 3,
   "walls": [
     {
       "a": [
@@ -12,7 +63,7 @@
         128.0
       ],
       "id": "1",
-      "material": 0
+      "material": 1
     },
     {
       "a": [
@@ -24,7 +75,7 @@
         128.0
       ],
       "id": "2",
-      "material": 0
+      "material": 1
     },
     {
       "a": [
@@ -36,7 +87,7 @@
         256.0
       ],
       "id": "3",
-      "material": 0
+      "material": 1
     },
     {
       "a": [
@@ -48,7 +99,7 @@
         128.0
       ],
       "id": "4",
-      "material": 0
+      "material": 1
     }
   ]
 }

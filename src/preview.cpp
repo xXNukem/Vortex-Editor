@@ -4,13 +4,13 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 #include <vortex/core/geometry/segment.h>
-#include <vortex/core/graphics/color.h>
 #include <vortex/core/math/constants.h>
+#include <vortex/render/first_person/planes/plane_renderer.h>
 #include <vortex/render/first_person/raycast/raycast_geometry.h>
+#include <vortex/render/first_person/walls/wall_catalog.h>
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 #include <utility>
 
 namespace fp = vortex::first_person;
@@ -18,15 +18,76 @@ namespace fp = vortex::first_person;
 namespace {
 constexpr double wallHeight = 64;
 constexpr double eyeHeight = wallHeight / 2;
-constexpr auto ceiling = vortex::packOpaqueRgb(41, 52, 69);
-constexpr auto floorColor = vortex::packOpaqueRgb(69, 74, 79);
-constexpr vortex::Rgb palette[] = {
-    {149, 181, 205}, {224, 138, 105}, {116, 194, 161}, {224, 193, 122},
-    {166, 145, 209}, {118, 195, 209}, {204, 129, 159}, {192, 202, 177}
+
+// PlaneBank owns its two textures by value. Lend it the pixel vectors for the
+// synchronous draw, including any walls that use those same images. No other
+// editor code accesses the images until the storage is restored on scope exit.
+struct FrameMaterials {
+    const Materials& materials;
+    vortex::PlaneBank bank;
+    const TextureImage* floor;
+    const TextureImage* ceiling;
+    bool shared;
+
+    const TextureImage* resolve(const PlaneSurface& plane, std::uint32_t& background) const {
+        const auto item = plane.material ? materials.find(*plane.material) : materials.end();
+        const auto* entry = item == materials.end() ? nullptr : &item->second;
+        const auto color = entry ? entry->fallback : plane.color;
+        background = vortex::packOpaqueRgb(color.r, color.g, color.b);
+        return entry && entry->image && vortex::validTexture(entry->image->texture) ? entry->image.get() : nullptr;
+    }
+
+    FrameMaterials(const LevelDocument& level, fp::SceneStyle& style)
+        : materials(level.materials), floor(resolve(level.planes.floor, style.floorColor)),
+          ceiling(resolve(level.planes.ceiling, style.ceilingColor)), shared(floor && floor == ceiling) {
+        if (shared) ceiling = nullptr;
+        if (floor) std::swap(bank.floor, floor->texture);
+        if (ceiling) std::swap(bank.ceiling, ceiling->texture);
+        if (floor || ceiling) style.planes = &bank;
+        style.planeRepeat = level.planes.repeat;
+        style.wallContext = this;
+        style.wallMaterial = wall;
+    }
+    FrameMaterials(const FrameMaterials&) = delete;
+    FrameMaterials& operator=(const FrameMaterials&) = delete;
+    ~FrameMaterials() {
+        if (floor) std::swap(bank.floor, floor->texture);
+        if (ceiling) std::swap(bank.ceiling, ceiling->texture);
+    }
+
+    static fp::WallSample wall(const void* context, const vortex::RayHit& hit) {
+        const auto& frame = *static_cast<const FrameMaterials*>(context);
+        const auto it = frame.materials.find(hit.type);
+        if (it == frame.materials.end()) return {nullptr, 0, materialColor(hit.type)};
+        const auto& entry = it->second;
+        fp::WallCatalog catalog;
+        catalog.fallback = entry.fallback;
+        if (const auto* image = entry.image.get()) {
+            if (image == frame.floor) catalog.overrideTexture = &frame.bank.floor;
+            else if (image == frame.ceiling) catalog.overrideTexture = &frame.bank.ceiling;
+            else catalog.overrideTexture = &image->texture;
+        }
+        return catalog.sample(hit);
+    }
 };
 
-fp::WallSample material(const void*, const vortex::RayHit& hit) {
-    return {nullptr, 0, palette[hit.type % std::size(palette)]};
+bool renderScene(fp::RenderWorkers& workers, const LevelDocument& level, const fp::View& view,
+                 std::vector<std::uint32_t>& pixels, fp::RenderBuffers& buffers) {
+    fp::SceneStyle style;
+    FrameMaterials frame(level, style);
+    // Workers finish reading the material bindings before any texture swap.
+    if (!workers.render(view, style, pixels, buffers)) return false;
+    if (frame.shared) {
+        // Both slots cannot own one vector. Draw the ceiling with the same
+        // image and Vortex's wall coverage, leaving the completed floor intact.
+        std::swap(frame.bank.floor, frame.bank.ceiling);
+        std::swap(frame.floor, frame.ceiling);
+        const auto& p = view.projection;
+        vortex::planes::render(pixels, view.camera,
+            {p.width, p.height, view.planeAndSpriteFocal, p.eyeHeight, view.wallHeight},
+            frame.bank, style.planeRepeat, &buffers.wallCoverage);
+    }
+    return true;
 }
 
 void prepare(vortex::PreparedRayScene& scene, const LevelDocument& level, vortex::Point origin) {
@@ -34,8 +95,12 @@ void prepare(vortex::PreparedRayScene& scene, const LevelDocument& level, vortex
     scene.walls.reserve(level.walls.size());
     for (const auto& entry : level.walls) {
         const Wall& wall = entry.second;
-        scene.walls.push_back(vortex::prepareRaySurface({wall.a.x, wall.a.y}, {wall.b.x, wall.b.y},
-                                                        origin, wall.material, 1.0));
+        const vortex::Point a{wall.a.x, wall.a.y}, b{wall.b.x, wall.b.y};
+        auto surface = vortex::prepareRaySurface(a, b, origin, wall.material, 1.0);
+        // U runs left to right on the visible side, independent of drawing order.
+        if (!surface.facesCamera && level.materials.count(wall.material))
+            surface = vortex::prepareRaySurface(b, a, origin, wall.material, 1.0);
+        scene.walls.push_back(surface);
     }
 }
 } // namespace
@@ -129,7 +194,8 @@ bool Preview3D::update(const WallEditor& editor, SDL_Renderer* renderer, int wid
     const bool prepareWalls = !texture || renderedRevision_ != editor.revision() ||
                               camera.x != rendered_.x || camera.y != rendered_.y;
     const bool resize = !texture || width != texture->w || height != texture->h;
-    if (!resize && !prepareWalls && camera.angle == rendered_.angle) return true;
+    if (!resize && !prepareWalls && camera.angle == rendered_.angle &&
+        materialRevision_ == editor.materialRevision()) return true;
     if (resize) {
         texture.reset(SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
                                         SDL_TEXTUREACCESS_STREAMING, width, height));
@@ -141,16 +207,14 @@ bool Preview3D::update(const WallEditor& editor, SDL_Renderer* renderer, int wid
     const auto projection = fp::standardProjection(width, height, camera.angle, eyeHeight, fov);
     const fp::View view{camera, projection.columns, wallHeight, projection.planeAndSpriteFocal,
                         scene, nullptr, {0.35, 160}};
-    fp::SceneStyle style;
-    style.wallMaterial = material;
-    style.ceilingColor = ceiling;
-    style.floorColor = floorColor;
-    if (!fp::render(view, style, pixels, buffers) ||
+    if (!workers_) workers_ = std::make_unique<fp::RenderWorkers>();
+    if (!renderScene(*workers_, level, view, pixels, buffers) ||
         !SDL_UpdateTexture(texture.get(), nullptr, pixels.data(), width * int(sizeof(pixels[0])))) {
         texture.reset();
         return false;
     }
     renderedRevision_ = editor.revision();
+    materialRevision_ = editor.materialRevision();
     rendered_ = camera;
     return true;
 }

@@ -24,17 +24,25 @@ void SDLCALL chosen(void* data, const char* const* files, int) {
     }
 }
 
-std::future<std::string> showDialog(SDL_Window* window, bool open) {
+std::future<std::string> showDialog(SDL_Window* window, FileStage stage) {
     static constexpr SDL_DialogFileFilter filter{"Vortex Editor Level", "velevel"};
+    static constexpr SDL_DialogFileFilter images{"Material texture", "png;bmp"};
     auto result = std::make_unique<std::promise<std::string>>();
     auto future = result->get_future();
-    if (open)
-        SDL_ShowOpenFileDialog(chosen, result.release(), window, &filter, 1, nullptr, false);
+    if (stage != FileStage::SavingAs)
+        SDL_ShowOpenFileDialog(chosen, result.release(), window,
+                               stage == FileStage::Importing ? &images : &filter, 1, nullptr, false);
     else
         SDL_ShowSaveFileDialog(chosen, result.release(), window, &filter, 1, "Untitled.velevel");
     return future;
 }
 } // namespace
+
+void DocumentUI::importTexture(std::optional<std::uint16_t> replace) {
+    if (stage_ != FileStage::Idle) return;
+    replace_ = replace;
+    stage_ = FileStage::Importing;
+}
 
 void DocumentUI::request(FileAction action, WallTools& tools) {
     if (stage_ != FileStage::Idle || action == FileAction::None) return;
@@ -101,7 +109,10 @@ void DocumentUI::save(fs::path path, WallTools& tools) {
 void DocumentUI::fileChosen(fs::path path, WallTools& tools) {
     if (path.empty()) return respond(FileChoice::Cancel, tools);
     try {
-        if (stage_ == FileStage::Opening) {
+        if (stage_ == FileStage::Importing) {
+            tools.editor.importTexture(path, replace_);
+            stage_ = FileStage::Idle;
+        } else if (stage_ == FileStage::Opening) {
             auto level = readDocument(path);
             tools.cancel();
             tools.editor.reset(std::move(level));
@@ -122,7 +133,8 @@ void DocumentUI::fileChosen(fs::path path, WallTools& tools) {
             save(std::move(path), tools);
         }
     } catch (const std::exception& e) {
-        fail(std::string(stage_ == FileStage::Opening ? "Open failed. " : "Save failed. ") + e.what());
+        fail(std::string(stage_ == FileStage::Importing ? "Import failed. " :
+                         stage_ == FileStage::Opening ? "Open failed. " : "Save failed. ") + e.what());
     }
 }
 
@@ -138,10 +150,10 @@ void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
     if (!ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
                                ImGuiWindowFlags_NoSavedSettings)) return;
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 26);
-    if (stage_ == FileStage::Opening || stage_ == FileStage::SavingAs) {
+    if (stage_ == FileStage::Opening || stage_ == FileStage::Importing || stage_ == FileStage::SavingAs) {
         ImGui::TextUnformatted("Waiting for the file dialog...");
         try {
-            if (!dialog_.valid()) dialog_ = showDialog(window, stage_ == FileStage::Opening);
+            if (!dialog_.valid()) dialog_ = showDialog(window, stage_);
             if (dialog_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
                 fileChosen(fs::u8path(dialog_.get()), tools);
         } catch (const std::exception& e) {

@@ -112,11 +112,171 @@ void finishField(WallEditor& editor) {
     else editor.commit();
 }
 
-void wallInspector(WallEditor& editor) {
+SDL_Texture* thumbnail(Workspace& workspace, std::uint16_t id, const Material& material) {
+    auto [item, first] = workspace.thumbnails.try_emplace(id);
+    auto& cached = item->second;
+    if (first) {
+        cached.source = material.image;
+        const auto& texture = material.image->texture;
+        using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+        // SDL borrows RGB storage only during the scaled copy.
+        Surface source(SDL_CreateSurfaceFrom(texture.width, texture.height, SDL_PIXELFORMAT_RGB24,
+                       const_cast<vortex::Rgb*>(texture.pixels.data()), texture.width * 3), SDL_DestroySurface);
+        const int longest = std::max(texture.width, texture.height);
+        Surface small(nullptr, SDL_DestroySurface);
+        if (source && longest > 128)
+            small.reset(SDL_ScaleSurface(source.get(), std::max(1, texture.width * 128 / longest),
+                                         std::max(1, texture.height * 128 / longest), SDL_SCALEMODE_LINEAR));
+        if (auto* surface = longest > 128 ? small.get() : source.get())
+            cached.texture.reset(SDL_CreateTextureFromSurface(SDL_GetRenderer(workspace.window), surface));
+        if (!cached.texture) SDL_Log("Thumbnail failed: %s", SDL_GetError());
+    }
+    return cached.texture.get();
+}
+
+void swatch(Workspace& workspace, std::uint16_t id, const Material* material, ImVec2 pos, float size,
+            const vortex::Rgb* solid = nullptr) {
+    auto* list = ImGui::GetWindowDrawList();
+    if (material && material->image) {
+        if (auto* image = thumbnail(workspace, id, *material)) {
+            const float scale = size / std::max(image->w, image->h);
+            const float x = (size - scale * image->w) / 2, y = (size - scale * image->h) / 2;
+            list->AddImage(reinterpret_cast<ImTextureID>(image), {pos.x + x, pos.y + y},
+                           {pos.x + size - x, pos.y + size - y});
+            return;
+        }
+    }
+    const auto rgb = material ? material->fallback : solid ? *solid : materialColor(id);
+    list->AddRectFilled(pos, {pos.x + size, pos.y + size}, IM_COL32(rgb.r, rgb.g, rgb.b, 255), size * .1f);
+}
+
+bool materialRow(Workspace& workspace, std::uint16_t id, const Material& material, bool selected) {
+    const auto pos = ImGui::GetCursorScreenPos();
+    const float line = ImGui::GetTextLineHeightWithSpacing();
+    ImGui::PushID(id);
+    const bool clicked = ImGui::Selectable("##item", selected, 0, {0, 2 * line});
+    ImGui::PopID();
+    if (ImGui::IsItemVisible()) {
+        swatch(workspace, id, &material, pos, 2 * line);
+        char label[280], details[32];
+        std::snprintf(label, sizeof(label), "#%u  %s", unsigned(id), material.name.c_str());
+        if (material.image) {
+            const auto& texture = material.image->texture;
+            std::snprintf(details, sizeof(details), "%d x %d", texture.width, texture.height);
+        } else std::snprintf(details, sizeof(details), "Missing");
+        const float x = pos.x + 2 * line + ImGui::GetStyle().ItemSpacing.x;
+        auto* list = ImGui::GetWindowDrawList();
+        list->AddText({x, pos.y}, ImGui::GetColorU32(selected ? ImGuiCol_CheckMark : ImGuiCol_Text), label);
+        list->AddText({x, pos.y + line}, material.image ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
+                      : IM_COL32(241, 161, 98, 255), details);
+        ImGui::SetItemTooltip("%s\n%s\n%s", label, details, material.reference.c_str());
+    }
+    return clicked;
+}
+
+void resources(Workspace& workspace) {
+    auto& editor = workspace.tools.editor;
+    const auto& materials = editor.document().materials;
+    // Discard stale handles before ImGui borrows any textures for this frame.
+    if (workspace.thumbnailRevision != editor.materialRevision()) {
+        auto& cache = workspace.thumbnails;
+        for (auto it = cache.begin(); it != cache.end();) {
+            const auto item = materials.find(it->first);
+            if (item == materials.end() || !item->second.image || it->second.source.lock() != item->second.image)
+                it = cache.erase(it);
+            else ++it;
+        }
+        workspace.thumbnailRevision = editor.materialRevision();
+    }
+    if (!workspace.resources) return;
+    if (ImGui::Begin("Resources", &workspace.resources)) {
+        const bool narrow = ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize("Import Texture...").x +
+                            2 * ImGui::GetStyle().FramePadding.x;
+        if (ImGui::Button(narrow ? "Import..." : "Import Texture...", {-1, 0}))
+            workspace.files.importTexture();
+        ImGui::SetItemTooltip("Create a material from a PNG or BMP image");
+        ImGui::BeginDisabled(!editor.activeMaterial);
+        if (ImGui::Button(narrow ? "Replace..." : "Replace Image...", {-1, 0}))
+            workspace.files.importTexture(editor.activeMaterial);
+        ImGui::SetItemTooltip("Change the active material on all surfaces using its ID");
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Materials");
+        if (materials.empty()) ImGui::TextWrapped("Import a PNG or BMP to create a material.");
+        for (const auto& [id, material] : materials)
+            if (materialRow(workspace, id, material, editor.activeMaterial == id)) editor.activeMaterial = id;
+    }
+    ImGui::End();
+}
+
+bool materialPicker(Workspace& workspace, std::optional<std::uint16_t>& selected,
+                    const vortex::Rgb* solid = nullptr) {
+    auto& editor = workspace.tools.editor;
+    const auto& materials = editor.document().materials;
+    const auto item = selected ? materials.find(*selected) : materials.end();
+    const auto* assigned = item == materials.end() ? nullptr : &item->second;
+    const float size = ImGui::GetFrameHeight();
+    swatch(workspace, selected.value_or(0), assigned, ImGui::GetCursorScreenPos(), size, solid);
+    ImGui::Dummy({size, size});
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1);
+    ImGui::BeginDisabled(materials.empty());
+    ImGui::SetNextWindowSizeConstraints({16 * ImGui::GetFontSize(), 0}, {FLT_MAX, 12 * size});
+    const auto previous = selected;
+    const char* empty = solid ? "Solid" : "Palette color";
+    if (ImGui::BeginCombo("##choose", assigned ? assigned->name.c_str() : empty)) {
+        if (solid && ImGui::Selectable(empty, !selected)) selected.reset();
+        for (const auto& [id, material] : materials) {
+            if (materialRow(workspace, id, material, id == selected)) {
+                selected = id;
+                editor.activeMaterial = id;
+            }
+            if (id == selected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (assigned && !assigned->image) ImGui::TextWrapped("Missing image. Replace it in Resources.");
+    return selected != previous;
+}
+
+void levelInspector(Workspace& workspace) {
+    auto& editor = workspace.tools.editor;
+    auto planes = editor.document().planes;
+    auto surface = [&](const char* name, PlaneSurface& plane) {
+        ImGui::PushID(name);
+        ImGui::SeparatorText(name);
+        if (materialPicker(workspace, plane.material, &plane.color)) editor.setPlanes(planes);
+        if (plane.material) {
+            ImGui::TextDisabled("Material #%u", unsigned(*plane.material));
+        } else {
+            auto& rgb = plane.color;
+            std::uint8_t channels[]{rgb.r, rgb.g, rgb.b};
+            ImGui::SetNextItemWidth(-3 * ImGui::GetFontSize());
+            if (ImGui::InputScalarN("RGB", ImGuiDataType_U8, channels, 3)) {
+                rgb = {channels[0], channels[1], channels[2]};
+                editor.setPlanes(planes);
+            }
+        }
+        ImGui::PopID();
+    };
+    surface("Floor", planes.floor);
+    surface("Ceiling", planes.ceiling);
+    ImGui::SeparatorText("Repeat");
+    ImGui::SetNextItemWidth(-1);
+    // ImGui validates scalar inputs on Enter or focus loss, once per edit.
+    if (ImGui::InputDouble("##repeat", &planes.repeat, 0, 0, "%.17g") && !editor.setPlanes(planes))
+        ImGui::SetTooltip("Use a positive finite period");
+    ImGui::TextWrapped("World units per tile on both surfaces.");
+    if (ImGui::Button("Reset surfaces", {-1, 0})) editor.setPlanes({});
+}
+
+void wallInspector(Workspace& workspace) {
+    auto& editor = workspace.tools.editor;
     const auto* wall = editor.current();
     ImGui::PushID(std::to_string(wall->id).c_str());
     ImGui::Text("Wall #%llu", static_cast<unsigned long long>(wall->id));
     ImGui::PushItemFlag(ImGuiItemFlags_LiveEditOnInputScalar, true);
+    ImGui::BeginDisabled(workspace.preview.active);
     for (int end = 0; end < 2; ++end) {
         ImGui::PushID(end);
         ImGui::SeparatorText(end == 0 ? "Start" : "End");
@@ -136,6 +296,7 @@ void wallInspector(WallEditor& editor) {
     wall = editor.current();
     ImGui::Separator();
     ImGui::TextWrapped("Length  %.6g", wall->length());
+    ImGui::EndDisabled();
     ImGui::TextUnformatted("Material ID");
     ImGui::SetNextItemWidth(-1);
     int material = wall->material;
@@ -149,6 +310,12 @@ void wallInspector(WallEditor& editor) {
     }
     finishField(editor);
     ImGui::PopItemFlag();
+    const Wall current = *editor.current();
+    std::optional<std::uint16_t> selected = current.material;
+    if (materialPicker(workspace, selected)) {
+        editor.preview(current.a, current.b, selected);
+        editor.commit();
+    }
     ImGui::PopID();
 }
 
@@ -174,16 +341,6 @@ FileAction menuBar(Workspace& workspace) {
         ImGui::EndMainMenuBar();
     }
     return action;
-}
-
-void panel(const char* name, bool& open, const char* message) {
-    if (!open) return;
-    if (ImGui::Begin(name, &open)) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s", message);
-        ImGui::PopStyleColor();
-    }
-    ImGui::End();
 }
 
 bool importPrototypeLayout() {
@@ -256,7 +413,7 @@ bool drawWorkspace(Workspace& workspace) {
     if (workspace.resetLayout) buildLayout(workspace);
     ImGui::DockSpaceOverViewport(dockspace);
 
-    panel("Resources", workspace.resources, "No project loaded");
+    resources(workspace);
     bool visible = false;
     if (workspace.viewport) {
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_DockingEmptyBg));
@@ -274,14 +431,15 @@ bool drawWorkspace(Workspace& workspace) {
         workspace.preview.release(workspace.window);
         if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
     }
-    auto& editor = workspace.tools.editor;
-    if (!editor.selected()) {
-        panel("Inspector", workspace.inspector, "Nothing selected");
-    } else if (workspace.inspector) {
+    if (workspace.inspector) {
         if (ImGui::Begin("Inspector", &workspace.inspector)) {
-            ImGui::BeginDisabled(workspace.preview.active);
-            wallInspector(editor);
-            ImGui::EndDisabled();
+            if (workspace.tools.editor.selected()) {
+                wallInspector(workspace);
+                if (ImGui::CollapsingHeader("Level surfaces")) levelInspector(workspace);
+            } else {
+                ImGui::TextUnformatted("Level surfaces");
+                levelInspector(workspace);
+            }
         }
         ImGui::End();
     }

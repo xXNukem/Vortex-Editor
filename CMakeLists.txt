@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(SDL3 3.2 CONFIG REQUIRED)
+find_package(PNG 1.6 REQUIRED)
 find_package(Vortex CONFIG REQUIRED COMPONENTS CPU Core)
 find_package(nlohmann_json 3.12 CONFIG QUIET)
 if(NOT nlohmann_json_FOUND)
@@ -40,9 +41,9 @@ target_include_directories(imgui PUBLIC
 target_link_libraries(imgui PUBLIC SDL3::SDL3)
 
 add_library(editor_ui STATIC src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp
-    src/preview.cpp src/walls.cpp src/document.cpp src/document_ui.cpp)
+    src/preview.cpp src/materials.cpp src/walls.cpp src/document.cpp src/document_ui.cpp)
 target_include_directories(editor_ui PUBLIC src)
-target_link_libraries(editor_ui PUBLIC SDL3::SDL3 imgui Vortex::CPU Vortex::Core PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(editor_ui PUBLIC SDL3::SDL3 imgui Vortex::CPU Vortex::Core PRIVATE PNG::PNG nlohmann_json::nlohmann_json)
 
 add_executable(VortexEditor src/main.cpp)
 target_link_libraries(VortexEditor PRIVATE editor_ui)
@@ -60,4 +61,8 @@ if(BUILD_TESTING)
     add_executable(PreviewTests tests/preview.cpp)
     target_link_libraries(PreviewTests PRIVATE editor_ui)
     add_test(NAME Preview3D COMMAND PreviewTests)
+
+    add_executable(MaterialTests tests/materials.cpp)
+    target_link_libraries(MaterialTests PRIVATE editor_ui PNG::PNG)
+    add_test(NAME Materials COMMAND MaterialTests)
 endif()
