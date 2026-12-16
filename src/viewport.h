@@ -1,6 +1,7 @@
 #pragma once
 
 #include "walls.h"
+#include "navigation.h"
 #include <SDL3/SDL_render.h>
 
 // The camera stores the world point at the canvas midpoint. Screen positions use
@@ -8,12 +9,14 @@
 struct Viewport2D {
     using Point = Point2D;
     Point center{};
+    Navigation navigation;
 
     void setCanvas(Point midpoint, double uiScale);
     Point worldToScreen(Point world) const;
     Point screenToWorld(Point screen) const;
     double zoom() const;
     double screenUnitsPerWorldUnit() const { return uiScale_ * zoom(); }
+    int snapStep = 0;
     double gridStep() const;
     void zoomAt(Point cursor, double wheel);
     void pan(Point screenDelta);
@@ -24,15 +27,20 @@ private:
     double wheelSteps_ = 0;
 };
 
+struct Preview3D;
 struct WallTools {
     enum class Part { None, Body, A, B, Sprite, Region, Vertex, Shared };
     WallEditor editor;
     enum class Tool { Select, Wall, Camera, Sprite, Region };
     Tool tool = Tool::Select;
-    bool snap = true;
+    bool snap = true, bypass = false;
     int interval = 32;
     std::optional<Point2D> first; // Wall start or pending camera anchor.
+    std::optional<Point2D> failedAt;
     EdgeId contact = 0;
+    Point2D insertion{};
+    double splitPercent = 50;
+    void contextMenu(const Viewport2D&, bool hovered, Preview3D&);
     Point2D firstQuery{}, moving{};
     authoring::Issue issue{};
     RegionId floorFrom = 0, ceilingFrom = 0;

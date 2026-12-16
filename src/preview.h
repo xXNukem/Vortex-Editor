@@ -1,5 +1,6 @@
 #pragma once
 
+#include "elevations.h"
 #include <SDL3/SDL_render.h>
 #include <vortex/core/geometry/slide.h>
 #include <vortex/core/math/constants.h>
@@ -17,6 +18,7 @@
 #include <map>
 #include <vector>
 
+namespace authoring { struct Network; }
 struct LevelDocument;
 struct TextureImage;
 class WallEditor;
@@ -39,6 +41,11 @@ struct Preview3D {
     vortex::CameraPose camera;
 
     bool collision = true;
+    double eyeOffset = 32, bodyHeight = 40, maxStep = 8;
+    double eyeZ() const;
+    vortex::VerticalRange spaceAt(vortex::Point point) const;
+    void navigationMenu();
+    void readNavigation(const char* line);
     vortex::SlideSettings slide{8., .01, 6};
 
     void syncGeometry(const WallEditor& editor);
@@ -56,7 +63,7 @@ private:
         vortex::gpu::SceneRenderer scene;
         vortex::gpu::SceneMaterials materials;
         std::vector<vortex::planes::Surface> sources;
-        std::uint64_t catalog = 0, walls = 0;
+        std::uint64_t catalog = 0, walls = 0, spaces = 0;
     };
     // Destroy the SDL view before releasing the Vortex color attachment.
     std::unique_ptr<GpuScene> gpu_;
@@ -88,6 +95,10 @@ private:
     std::vector<vortex::Segment> segments_;
     std::vector<vortex::PreparedRaySurface> maskedWalls_;
     bool autoFrame_ = true;
+    Elevations elevations_;
+    std::shared_ptr<const authoring::Network> network_;
+    double cachedStep_ = -1, cachedBody_ = -1, renderedEye_ = 0;
+    std::uint64_t spaceRevision_ = 0, renderedSpace_ = 0;
     std::uint64_t geometryRevision_ = 0;
     std::uint64_t renderedRevision_ = 0;
     std::uint64_t materialRevision_ = 0, maskRevision_ = 0;

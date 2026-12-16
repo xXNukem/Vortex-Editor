@@ -1,5 +1,6 @@
 #include "walls.h"
 
+#include <algorithm>
 #include <bitset>
 #include <cmath>
 #include <stdexcept>
@@ -16,7 +17,7 @@ bool Wall::valid() const {
 }
 
 bool Wall::operator==(const Wall& other) const {
-    return id == other.id && material == other.material && a.x == other.a.x &&
+    return id == other.id && material == other.material && right == other.right && a.x == other.a.x &&
            a.y == other.a.y && b.x == other.b.x && b.y == other.b.y;
 }
 
@@ -65,6 +66,7 @@ void WallEditor::reset(LevelDocument document) {
     replacement.document_ = std::move(document);
     if (!replacement.document_.automatic && !replacement.prepareRegions({}, true)) throw std::runtime_error(replacement.regionError_);
     replacement.regionRevision_ = regionRevision_ + 1;
+    replacement.spaceRevision_ = spaceRevision_ + 1;
     *this = std::move(replacement);
     spriteRevision_ = sprites;
     resourceRevision_ = resources;
@@ -147,7 +149,35 @@ bool WallEditor::previewSprite(SpriteObject candidate) {
     return true;
 }
 
+vortex::VerticalRange WallEditor::space(RegionId id) const {
+    if (!document_.automatic || !id) return {0,64};
+    if (spaceDraft_ && spaceDraft_->face == id) return spaceDraft_->space;
+    return document_.automatic->faces.at(id).space;
+}
+
+bool WallEditor::previewSpace(authoring::SetSpace change) {
+    if (!change.space.valid() || !document_.automatic || !document_.automatic->faces.count(change.face)) {
+        cancel();
+        return false;
+    }
+    spaceDraft_ = change;
+    ++spaceRevision_;
+    return true;
+}
+
+void WallEditor::cancel() {
+    draft_.reset();
+    spriteDraft_.reset();
+    if (spaceDraft_) ++spaceRevision_;
+    spaceDraft_.reset();
+}
+
 void WallEditor::commit() {
+    if (spaceDraft_) {
+        const auto change = *spaceDraft_;
+        spaceDraft_.reset();
+        author(change);
+    }
     if (spriteDraft_) record(SpriteChange{*selectedSprite(), spriteDraft_});
     if (draft_) record(WallChange{*selected(), draft_});
 }
@@ -198,7 +228,18 @@ void WallEditor::importTexture(const std::filesystem::path& path, std::optional<
         std::bitset<65536> used;
         for (const auto& entry : walls()) used.set(entry.second.material);
         if (document_.automatic)
-            for (const auto& entry : document_.automatic->vertical->panels) used.set(entry.second.material);
+            for (const auto& entry : document_.automatic->vertical->panels) {
+                used.set(entry.second.material);
+                used.set(entry.second.back());
+            }
+        if (document_.automatic) {
+            for (const auto& entry : document_.automatic->faces) {
+                used.set(entry.second.lower);
+                used.set(entry.second.upper);
+                used.set(entry.second.sides);
+            }
+            for (const auto& item : document_.automatic->vertical->overrides) used.set(item.second);
+        }
         if (draft_) used.set(draft_->material);
         while (id && (used[id] || materials.count(id))) ++id;
         if (!id) throw std::runtime_error("No unused material ID.");
@@ -254,7 +295,13 @@ bool WallEditor::apply(const Change& change, bool forward) {
     if (const auto* drawing = std::get_if<DrawingChange>(&change)) {
         const auto& next = forward ? drawing->after : drawing->before;
         const auto& current = document_.automatic;
-        if (current->network != next->network) ++regionRevision_;
+        if (current->network != next->network) {
+            ++regionRevision_;
+            ++spaceRevision_;
+        } else if (!std::equal(current->faces.begin(),current->faces.end(),next->faces.begin(),
+                               [](const auto& a, const auto& b){return a.second.space == b.second.space;})) {
+            ++spaceRevision_;
+        }
         if (current->vertical != next->vertical) ++revision_;
         ++materialRevision_;
         document_.automatic = next;

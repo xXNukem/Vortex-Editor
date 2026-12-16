@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "region_inspector.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -78,14 +79,16 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
     const auto& io = ImGui::GetIO();
     const bool mac = io.ConfigMacOSXBehaviors;
     const auto edge = tools.selectedEdge();
+    const bool physical = editor.selection().kind == authoring::Kind::Wall;
+    const bool vertex = editor.selection().kind == authoring::Kind::Vertex;
     const bool canDelete = editing && tools.tool != Tool::Camera && tools.tool != Tool::Region &&
-                           (edge || editor.selected() || editor.selectedSprite() || editor.selectedRegion());
+                           (vertex || edge || editor.selected() || editor.selectedSprite() || editor.selectedRegion());
     bool undo = false, redo = false, erase = false;
     if (ImGui::BeginMenu("Edit")) {
         undo = ImGui::MenuItem("Undo", mac ? "Cmd+Z" : "Ctrl+Z", false, editor.canUndo());
         redo = ImGui::MenuItem("Redo", mac ? "Cmd+Shift+Z" : "Ctrl+Shift+Z", false, editor.canRedo());
         ImGui::Separator();
-        erase = ImGui::MenuItem(edge ? "Remove Boundary" : editor.selectedRegion() ? "Delete Region" :
+        erase = ImGui::MenuItem(vertex ? "Delete Vertex" : physical ? "Delete Physical Wall" : edge ? "Remove Boundary" : editor.selectedRegion() ? "Delete Region" :
                                 editor.selectedSprite() ? "Delete Sprite" : "Delete Wall", "Delete", false, canDelete);
         ImGui::EndMenu();
     }
@@ -105,10 +108,12 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
             if (ImGui::IsKeyChordPressed(ImGuiKey_W)) tools.setTool(Tool::Wall);
             if (ImGui::IsKeyChordPressed(ImGuiKey_C)) tools.setTool(Tool::Camera);
             if (ImGui::IsKeyChordPressed(ImGuiKey_S)) tools.setTool(Tool::Sprite);
-            if (!editor.document().automatic && ImGui::IsKeyChordPressed(ImGuiKey_R)) tools.setTool(Tool::Region);
+            if (ImGui::IsKeyChordPressed(ImGuiKey_R)) tools.setTool(Tool::Region);
             if (tools.tool == Tool::Region) {
                 if (ImGui::IsKeyPressed(ImGuiKey_Escape)) tools.setTool(Tool::Select);
-                else if (ImGui::IsKeyChordPressed(ImGuiKey_Enter)) tools.finishRegion();
+                else if (editor.document().automatic) {
+                    if (ImGui::IsKeyChordPressed(ImGuiKey_Enter)) tools.cancel();
+                } else if (ImGui::IsKeyChordPressed(ImGuiKey_Enter)) tools.finishRegion();
                 else if (!tools.outline.empty() && ImGui::IsKeyPressed(ImGuiKey_Backspace)) {
                     tools.outline.pop_back();
                     editor.clearRegionError();
@@ -121,7 +126,10 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
     if (undo || redo || erase) tools.cancel();
     if (undo) editor.undo();
     else if (redo) editor.redo();
-    else if (erase && edge) tools.apply(authoring::Remove{edge});
+    else if (erase && vertex) tools.apply(authoring::Join{editor.selection().id});
+    else if (erase && physical) {
+        if (tools.apply(authoring::ErasePanel{edge})) editor.pick({authoring::Kind::Edge,edge});
+    } else if (erase && edge) tools.apply(authoring::Remove{edge});
     else if (erase) editor.eraseSelected();
 }
 
@@ -295,8 +303,10 @@ void resources(Workspace& workspace) {
     ImGui::End();
 }
 
+} // namespace
+
 bool materialPicker(Workspace& workspace, std::optional<std::uint16_t>& selected,
-                    const vortex::Rgb* solid = nullptr) {
+                    const vortex::Rgb* solid) {
     auto& editor = workspace.tools.editor;
     const auto& materials = editor.document().materials;
     const auto item = selected ? materials.find(*selected) : materials.end();
@@ -309,7 +319,7 @@ bool materialPicker(Workspace& workspace, std::optional<std::uint16_t>& selected
     ImGui::BeginDisabled(materials.empty());
     ImGui::SetNextWindowSizeConstraints({16 * ImGui::GetFontSize(), 0}, {FLT_MAX, 12 * size});
     const auto previous = selected;
-    const char* empty = solid ? "Solid" : "Palette color";
+    const char* empty = solid ? "Solid" : selected ? "Palette color" : "Mixed";
     if (ImGui::BeginCombo("##choose", assigned ? assigned->name.c_str() : empty)) {
         if (solid && ImGui::Selectable(empty, !selected)) selected.reset();
         for (const auto& [id, material] : materials) {
@@ -326,6 +336,7 @@ bool materialPicker(Workspace& workspace, std::optional<std::uint16_t>& selected
     return selected != previous;
 }
 
+namespace {
 void surfaceMode(WallEditor& editor) {
     if (editor.document().automatic) return;
     auto planes = editor.document().planes;
@@ -344,7 +355,9 @@ void surfaceMode(WallEditor& editor) {
     option("Regions", SurfaceMode::Regions, "Limit the floor and ceiling to drawn regions.");
 }
 
-bool surfaceField(Workspace& workspace, const char* name, PlaneSurface& plane, bool background = false) {
+} // namespace
+
+bool surfaceField(Workspace& workspace, const char* name, PlaneSurface& plane, bool background) {
     ImGui::PushID(name);
     ImGui::SeparatorText(name);
     bool changed = !background && materialPicker(workspace, plane.material, &plane.color);
@@ -363,6 +376,7 @@ bool surfaceField(Workspace& workspace, const char* name, PlaneSurface& plane, b
     return changed;
 }
 
+namespace {
 void levelInspector(Workspace& workspace) {
     auto& editor = workspace.tools.editor;
     auto planes = editor.document().planes;
@@ -400,11 +414,7 @@ void automaticInspector(Workspace& workspace) {
     const auto selection = tools.editor.selection();
     const auto id = selection.id;
     if (selection.kind == Kind::Face) {
-        auto card = drawing->faces.at(id);
-        ImGui::Text("Face #%llu", static_cast<unsigned long long>(id));
-        const bool changed = surfaceField(workspace,"Floor",card.floor);
-        if (surfaceField(workspace,"Ceiling",card.ceiling) || changed)
-            tools.apply(Paint{id,card.floor,card.ceiling});
+        inspectRegion(workspace,id);
         return;
     }
     if (selection.kind == Kind::Vertex) {
@@ -412,11 +422,17 @@ void automaticInspector(Workspace& workspace) {
         auto p = net.vertices.at(id);
         ImGui::BeginDisabled(workspace.preview.active);
         ImGui::SetNextItemWidth(-2*ImGui::GetFontSize());
-        bool changed = ImGui::InputDouble("X",&p.x,0,0,"%.17g");
+        bool changed = ImGui::InputDouble("X",&p.x,0,0,"%.17g",ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SetNextItemWidth(-2*ImGui::GetFontSize());
-        changed |= ImGui::InputDouble("Y",&p.y,0,0,"%.17g");
+        changed |= ImGui::InputDouble("Y",&p.y,0,0,"%.17g",ImGuiInputTextFlags_EnterReturnsTrue);
         if (changed) tools.apply(Move{id,p});
         ImGui::EndDisabled();
+        if (!workspace.preview.active && ImGui::Button("Delete vertex",{-1,0})) tools.apply(Join{id});
+        if (tools.issue.reason == Error::JoinFinish) {
+            ImGui::TextWrapped("Keep both finishes from which edge?");
+            for (const auto key : {tools.issue.first,tools.issue.second})
+                if (ImGui::Button(("Keep edge #" + std::to_string(key)).c_str())) tools.apply(Join{id,key});
+        }
         ImGui::SeparatorText("Incident edges");
         for (auto e : net.edges)
             if ((e.a == id || e.b == id) && ImGui::Selectable(("Edge #" + std::to_string(e.id)).c_str()))
@@ -434,21 +450,27 @@ void automaticInspector(Workspace& workspace) {
     if (hasPanel) {
         ImGui::Text("%s #%llu",active ? "Physical wall" : "Opening, saved wall",
                     static_cast<unsigned long long>(panel->second.id));
-        std::optional<std::uint16_t> material = panel->second.material;
-        if (materialPicker(workspace,material)) tools.apply(SetWall{key,active,material});
-        int value = *material;
-        ImGui::SetNextItemWidth(-6*ImGui::GetFontSize());
-        if (ImGui::InputInt("Material",&value,0,0) && value >= 0 && value <= UINT16_MAX)
-            tools.apply(SetWall{key,active,static_cast<std::uint16_t>(value)});
+        inspectPanel(workspace,*drawing,it-net.edges.begin(),panel->second);
     } else ImGui::TextDisabled("Open boundary");
+    if (!active) inspectTrims(workspace,*drawing,it-net.edges.begin());
     ImGui::BeginDisabled(workspace.preview.active);
     ImGui::SeparatorText("Boundary");
     if (ImGui::Button(active ? "Make opening" : hasPanel ? "Restore wall" : "Add wall",{-1,0})) {
         if (tools.apply(SetWall{key,!active,hasPanel ? std::nullopt : tools.editor.activeMaterial}))
             tools.editor.pick({Kind::Edge,key});
     }
-    ImGui::SetItemTooltip("Keep both faces. Openings have no collision.");
+    ImGui::SetItemTooltip("Keep the finish and both faces. Passage depends on height and clearance.");
+    if (hasPanel && ImGui::Button(active ? "Delete physical wall" : "Forget saved wall",{-1,0})) {
+        if (tools.apply(ErasePanel{key})) tools.editor.pick({Kind::Edge,key});
+    }
+    if (hasPanel) ImGui::SetItemTooltip("Discard the panel and both finishes. Keep the boundary.");
     if (ImGui::Button("Split at midpoint",{-1,0})) tools.apply(Split{key,vortex::segmentPoint(a,b,.5)});
+    ImGui::SetNextItemWidth(-5*ImGui::GetFontSize());
+    ImGui::InputDouble("At %",&tools.splitPercent,0,0,"%.8g");
+    ImGui::BeginDisabled(!(tools.splitPercent > 0 && tools.splitPercent < 100));
+    if (ImGui::Button("Insert vertex",{-1,0}))
+        tools.apply(Split{key,vortex::segmentPoint(a,b,tools.splitPercent/100)});
+    ImGui::EndDisabled();
     if (active && ImGui::Button("Open middle third",{-1,0}))
         tools.apply(OpenSpan{key,vortex::segmentPoint(a,b,1./3),vortex::segmentPoint(a,b,2./3)});
     if (ImGui::Button("Remove boundary",{-1,0})) tools.apply(Remove{key});
@@ -462,7 +484,7 @@ void resolveMerge(WallTools& tools) {
     constexpr char title[] = "Merge faces";
     if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
     if (!ImGui::BeginPopupModal(title,nullptr,ImGuiWindowFlags_AlwaysAutoResize)) return;
-    ImGui::TextUnformatted("Choose the finish to keep for each surface.");
+    ImGui::TextUnformatted("Choose floor and ceiling heights and finishes.");
     const auto choose = [&](const char* name, RegionId& donor, bool floor) {
         ImGui::PushID(name);
         ImGui::SeparatorText(name);
@@ -473,6 +495,8 @@ void resolveMerge(WallTools& tools) {
                 (plane.material ? tools.editor.document().materials.at(*plane.material).name :
                 "RGB " + std::to_string(plane.color.r) + ", " + std::to_string(plane.color.g) +
                 ", " + std::to_string(plane.color.b));
+            ImGui::TextDisabled("Z %.3f%s",floor ? card.space.floor : card.space.ceiling,
+                                card.space.solid ? " (solid)" : "");
             if (ImGui::RadioButton(label.c_str(),donor == id)) donor = id;
         }
         ImGui::PopID();
@@ -665,6 +689,8 @@ FileAction menuBar(Workspace& workspace) {
                 }
                 ImGui::EndMenu();
             }
+            workspace.view.navigation.menu();
+            workspace.preview.navigationMenu();
             scaleMenu(workspace.zoomPercent);
             if (ImGui::MenuItem("Restore Default Layout")) workspace.resetLayout = true;
             ImGui::EndMenu();
@@ -710,6 +736,8 @@ void loadWorkspace(Workspace& workspace) {
     };
     handler.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line) {
         auto& w = *static_cast<Workspace*>(entry);
+        w.view.navigation.read(line);
+        w.preview.readNavigation(line);
         int zoom, resources, viewport, inspector;
         if (std::strcmp(line, "Backend=CPU") == 0) w.preview.selectBackend(Backend::CPU);
         if (std::strcmp(line, "Backend=GPU") == 0) w.preview.selectBackend(Backend::GPU);
@@ -726,9 +754,13 @@ void loadWorkspace(Workspace& workspace) {
     };
     handler.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out) {
         const auto& w = *static_cast<Workspace*>(h->UserData);
-        out->appendf("[Vortex][Workspace]\nZoom=%d\nPanels=%d,%d,%d\nBackend=%s\n\n",
+        out->appendf("[Vortex][Workspace]\nZoom=%d\nPanels=%d,%d,%d\nBackend=%s\n",
                      w.zoomPercent, w.resources, w.viewport, w.inspector,
                      w.preview.requested == Backend::GPU ? "GPU" : w.preview.requested == Backend::CPU ? "CPU" : "Automatic");
+        out->appendf("Walking=%.17g,%.17g,%.17g\n",w.preview.eyeOffset,w.preview.bodyHeight,w.preview.maxStep);
+        const auto& n = w.view.navigation;
+        out->appendf("Navigation=%d,%.8g,%.8g,%d,%d,%d\n\n", int(n.profile), n.zoom, n.scroll,
+                     n.invertX, n.invertY, n.invertZoom);
     };
     ImGui::AddSettingsHandler(&handler);
 
@@ -768,6 +800,7 @@ bool drawWorkspace(Workspace& workspace) {
         ImGui::PopStyleColor();
     }
     if (!visible || !workspace.viewport) {
+        workspace.view.navigation.cancel("viewport hidden");
         workspace.preview.release(workspace.window);
         if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
     }

@@ -69,6 +69,49 @@ void image(const path& file, bool mask) {
 void acceptance(SDL_Renderer* renderer, const path& dir) {
     WallEditor editor;
     editor.startAutomatic();
+    rectangle(editor,0,0,80,80);
+    const auto stable = editor.regionAt({10,10});
+    const auto shape = drawing(editor).network;
+    for (auto range : {vortex::VerticalRange{0,0},{24,16},{NAN,64},{0,INFINITY},{-1e9,1}})
+        REQUIRE(!editor.author(SetSpace{stable,range}));
+    REQUIRE(editor.author(SetSpace{stable,{-24,128}}));
+    REQUIRE(drawing(editor).network == shape);
+    REQUIRE(editor.author(Add{{10,10},{20,10},std::nullopt}));
+    REQUIRE(editor.author(Add{{20,10},{20,20},std::nullopt}));
+    REQUIRE(editor.author(Add{{20,20},{10,20},std::nullopt}));
+    REQUIRE(editor.author(Add{{10,20},{10,10},std::nullopt}));
+    const auto nested = editor.regionAt({15,15});
+    REQUIRE(nested != stable && drawing(editor).faces.at(nested).space.floor == -24);
+    REQUIRE(summarize(drawing(editor),nested).walls == 0);
+    for (int i=0;i<5;++i) editor.undo();
+    REQUIRE(editor.author(Split{1,{20,1}}));
+    REQUIRE(!editor.author(Split{1,{20,0}}));
+    REQUIRE(!editor.author(Split{1,{-40,0}}));
+    REQUIRE(editor.author(Split{1,{10,0}}));
+    const auto node = vertex(editor,{10,0});
+    REQUIRE(editor.author(Move{node,{9,-8}}));
+    REQUIRE(editor.author(Join{node}));
+    REQUIRE(editor.regionAt({10,10}) == stable && editor.document().supports().size() == 4);
+    editor.undo();
+    REQUIRE(vertex(editor,{9,-8}) == node);
+    editor.redo();
+    REQUIRE(editor.author(SetWall{1,true,7}));
+    REQUIRE(!editor.author(Join{vertex(editor,{20,0})}));
+    REQUIRE(editor.author(Join{vertex(editor,{20,0}),1}));
+    REQUIRE(editor.document().supports().at(1).material == 7);
+    editor.startAutomatic();
+    REQUIRE(editor.create({0,0},{80,80}));
+    REQUIRE(editor.author(Split{1,{25,15}}) && vertex(editor,{20,20}));
+    editor.startAutomatic();
+    REQUIRE(editor.create({0,0},{80,0}) && editor.create({80,0},{40,60}) && editor.create({40,60},{0,0}));
+    const auto triangle = editor.regionAt({40,10});
+    REQUIRE(editor.author(PaintWalls{triangle,5}));
+    REQUIRE(editor.author(Move{vertex(editor,{40,60}),{40,-60}}));
+    REQUIRE(editor.regionAt({40,-10}) == triangle && summarize(drawing(editor),triangle).material == 5);
+    REQUIRE(drawing(editor).vertical->panels.at(1).back() == 5);
+    REQUIRE(editor.author(SetSpace{triangle,{999900,1000000}}));
+    REQUIRE(editor.space(triangle).clearance() == 100);
+    editor.startAutomatic();
     const auto& level = editor.document();
     Preview3D preview;
     const auto draw = [&] { REQUIRE(preview.update(editor, renderer, 160, 120)); };
@@ -96,6 +139,24 @@ void acceptance(SDL_Renderer* renderer, const path& dir) {
     REQUIRE(editor.author(Add{{128,64},{128,192}}));
     const auto b = editor.regionAt({180,64});
     REQUIRE(b && b != a && editor.regionAt({64,64}) == a && editor.regionAt({128,64}) == a);
+    const auto bottomDivider = edge(editor,{128,0},{128,64});
+    const auto topology = drawing(editor).network;
+    REQUIRE(editor.author(ErasePanel{bottomDivider}));
+    REQUIRE(!drawing(editor).vertical->panels.count(bottomDivider) && drawing(editor).network == topology);
+    editor.undo();
+    REQUIRE(drawing(editor).vertical->panels.at(bottomDivider).active);
+    REQUIRE(editor.author(PaintWalls{a,15}));
+    REQUIRE(editor.author(PaintWalls{b,27}));
+    REQUIRE(summarize(drawing(editor),a).material == 15 && summarize(drawing(editor),b).material == 27);
+    REQUIRE(editor.author(PaintSide{bottomDivider,true,30}));
+    REQUIRE(summarize(drawing(editor),b).mixed && summarize(drawing(editor),a).material == 15);
+    REQUIRE(editor.author(PaintWalls{b,22}));
+    REQUIRE(drawing(editor).network == topology && summarize(drawing(editor),b).material == 22);
+    editor.undo();
+    REQUIRE(summarize(drawing(editor),b).mixed);
+    editor.redo();
+    REQUIRE(summarize(drawing(editor),b).material == 22);
+    for (int i=0;i<4;++i) editor.undo();
     REQUIRE(drawing(editor).faces.at(b).floor.material == 1 && drawing(editor).faces.at(b).ceiling.material == 1);
     REQUIRE(editor.author(Paint{b,{{},{2,176,3}},{{},{3,6,171}}}));
     const auto divider = edge(editor,{128,64},{128,192});
@@ -199,7 +260,7 @@ void acceptance(SDL_Renderer* renderer, const path& dir) {
     REQUIRE(copy.pixels == preview.pixels && copy.buffers.depth == preview.buffers.depth);
     REQUIRE(!copy.overlaps({128,96}) && copy.overlaps({128,155}));
     auto json = nlohmann::json::parse(std::ifstream(file));
-    REQUIRE(json.at("version") == 6 && !json.contains("regions") && !json.contains("walls"));
+    REQUIRE(json.at("version") == 7 && !json.contains("regions") && !json.contains("walls"));
     std::reverse(json["edges"].begin(), json["edges"].end());
     std::reverse(json["faces"].begin(), json["faces"].end());
     std::ofstream(file) << json;
@@ -207,6 +268,16 @@ void acceptance(SDL_Renderer* renderer, const path& dir) {
     REQUIRE(loaded.pick({Kind::Edge, middle}));
     REQUIRE(loaded.author(SetWall{middle,true}));
     loaded.undo();
+    // Round trip asymmetric finishes, inactive panel overrides and solid geometry.
+    REQUIRE(loaded.author(PaintSide{middle,true,12}));
+    REQUIRE(loaded.author(SetSpace{b,{-20.125,81.25,true}}));
+    REQUIRE(loaded.author(PaintTrim{b,Finish::Solid,8}));
+    REQUIRE(loaded.author(PaintTrim{0,Finish::Lower,27,middle}));
+    const auto elevated = dir / "elevated.velevel";
+    saveDocument(elevated,loaded);
+    REQUIRE(*readDocument(elevated).automatic == drawing(loaded));
+    for (int i = 0; i < 4; ++i) loaded.undo();
+    REQUIRE(!loaded.dirty());
     const auto original = loaded.document().automatic;
     const auto reject = [&](const auto& corrupt) {
         std::ofstream(file) << corrupt;
@@ -216,6 +287,15 @@ void acceptance(SDL_Renderer* renderer, const path& dir) {
         REQUIRE(loaded.canRedo() && loaded.selection().id == middle);
     };
     auto bad = json;
+    bad["faces"][0]["floorHeight"] = 64;
+    reject(bad);
+    bad = json;
+    bad["faces"][0]["solid"] = 1;
+    reject(bad);
+    bad = json;
+    bad["edges"][0]["overrides"]["upper"] = -1;
+    reject(bad);
+    bad = json;
     bad["edges"][0]["a"] = "99999";
     reject(bad);
     bad = json;
@@ -233,6 +313,21 @@ void acceptance(SDL_Renderer* renderer, const path& dir) {
     bad = json;
     bad["faces"][0]["floor"]["material"] = 600;
     reject(bad);
+    auto old = json;
+    old["version"] = 6;
+    for (auto& e : old["edges"]) {
+        e.erase("overrides");
+        if (!e["wall"].is_null()) e["wall"].erase("right");
+    }
+    for (auto& face : old["faces"])
+        for (auto key : {"solid","floorHeight","ceilingHeight","sides","lower","upper"}) face.erase(key);
+    std::ofstream(file) << old;
+    REQUIRE(*readDocument(file).automatic == drawing(editor));
+    REQUIRE(editor.author(SetSpace{a,{-24,128,true}}));
+    REQUIRE(editor.author(PaintSide{middle,true,401}));
+    REQUIRE(editor.author(PaintTrim{a,Finish::Upper,2,middle}));
+    saveDocument(file,editor);
+    REQUIRE(*readDocument(file).automatic == drawing(editor));
     json["next"]["edge"] = "18446744073709551615";
     std::ofstream(file) << json;
     openDocument(file,loaded);
@@ -271,6 +366,50 @@ void migration(const path& dir) {
     const auto restored = readDocument(file);
     REQUIRE(restored.automatic->vertical->panels.at(2).support == 1 && restored.next.wall == 3);
     REQUIRE(*restored.automatic == drawing(editor));
+}
+
+void stairs(SDL_Renderer* renderer) {
+    WallEditor editor;
+    editor.startAutomatic();
+    rectangle(editor,-128,-64,256,128);
+    for (double x : {-64.,0.,64.}) REQUIRE(editor.author(Add{{x,-64},{x,64},std::nullopt}));
+    const auto room = editor.regionAt({32,0});
+    const auto end = editor.regionAt({96,0});
+    editor.markSaved();
+    REQUIRE(editor.previewSpace({room,{4,64}}));
+    REQUIRE(editor.previewSpace({room,{17,80}}));
+    editor.cancel();
+    REQUIRE(!editor.dirty() && editor.space(room).floor == 0);
+    REQUIRE(editor.previewSpace({room,{8,80}}));
+    REQUIRE(editor.previewSpace({room,{16,80}}));
+    editor.commit();
+    REQUIRE(editor.dirty());
+    editor.undo();
+    REQUIRE(!editor.dirty());
+    editor.redo();
+    REQUIRE(editor.author(SetSpace{editor.regionAt({-32,0}),{8,72}}));
+    REQUIRE(editor.author(SetSpace{end,{-24,48}}));
+    Preview3D p;
+    p.selectBackend(Backend::CPU);
+    p.syncGeometry(editor);
+    REQUIRE(p.place({-96,0,0}));
+    for (int i=0;i<20;++i) p.navigate(editor,1,0,.1);
+    REQUIRE(p.camera.x > 55 && p.camera.x < 56.01 && p.eyeZ() == 48);
+    REQUIRE(p.update(editor,renderer,161,91));
+    auto frame = p.pixels;
+    REQUIRE(editor.author(SetSpace{room,{-48,-8}}));
+    REQUIRE(p.update(editor,renderer,161,91) && p.eyeZ() == -16 && p.pixels != frame);
+    REQUIRE(editor.author(SetSpace{room,{-48,-24}}));
+    p.syncGeometry(editor);
+    REQUIRE(p.eyeZ() < -24 && p.overlaps({32,0}) && !p.place({32,0,0}));
+    REQUIRE(editor.author(SetSpace{room,{0,64,true}}));
+    p.syncGeometry(editor);
+    REQUIRE(!p.place({32,0,0}) && p.place({-32,0,0}));
+    for (int i=0;i<10;++i) p.navigate(editor,1,0,.1);
+    REQUIRE(p.camera.x < -8);
+    p.collision = false;
+    for (int i=0;i<10;++i) p.navigate(editor,1,0,.1);
+    REQUIRE(p.camera.x > 64);
 }
 
 void topology() {
@@ -426,6 +565,7 @@ void continuity(SDL_Renderer* renderer, const path& dir, bool masked) {
 void checkAuthoring(SDL_Renderer* renderer, const std::filesystem::path& dir) {
     image(dir / "pattern.png", false);
     image(dir / "mask.png", true);
+    stairs(renderer);
     topology();
     migration(dir);
     acceptance(renderer, dir);

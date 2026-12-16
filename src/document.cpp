@@ -131,6 +131,7 @@ void loadImages(Catalog& items, const fs::path& directory, bool sprite, std::siz
 
 void readDrawing(const Json& root, LevelDocument& level) {
     using namespace authoring;
+    const bool elevated = root.at("version") == 7;
     const auto& next = root.at("next");
     require(next.size() == 5 && root.at("vertices").is_array() && root.at("edges").is_array() &&
             root.at("faces").is_array(), "Missing or unexpected drawing fields.");
@@ -148,20 +149,44 @@ void readDrawing(const Json& root, LevelDocument& level) {
                 "Invalid or duplicate vertex.");
     }
     for (const auto& e : root.at("edges")) {
-        require(e.size() == 4, "Invalid edge.");
+        require(e.size() == (elevated ? 5 : 4), "Invalid edge.");
         const auto id = objectId(e.at("id"));
         net.edges.push_back({id, objectId(e.at("a")), objectId(e.at("b"))});
+        if (elevated) {
+            const auto& trims = e.at("overrides");
+            require(trims.is_object() && trims.size() == 3, "Invalid wall overrides.");
+            const auto read = [&](const char* key, Finish kind) {
+                if (!trims.at(key).is_null()) vertical.overrides.emplace(Trim{id,kind},catalogId(trims.at(key)));
+            };
+            read("lower",Finish::Lower);
+            read("upper",Finish::Upper);
+            read("solid",Finish::Solid);
+        }
         const auto& wall = e.at("wall");
         if (wall.is_null()) continue;
-        require(wall.size() == 4 && wall.at("active").is_boolean(), "Invalid wall.");
+        require(wall.size() == (elevated ? 5 : 4) && wall.at("active").is_boolean(), "Invalid wall.");
         vertical.panels.emplace(id, Panel{objectId(wall.at("id")), objectId(wall.at("support")),
                                           catalogId(wall.at("material")), wall.at("active").get<bool>()});
+        if (elevated) {
+            auto& panel = vertical.panels.at(id);
+            panel.assign(panel.material,catalogId(wall.at("right")));
+        }
     }
     for (const auto& item : root.at("faces")) {
         const auto& a = item.at("anchor");
-        require(item.size() == 4 && a.size() == 2, "Invalid face.");
+        require(item.size() == (elevated ? 10 : 4) && a.size() == 2, "Invalid face.");
         Face card{{objectId(a.at("edge")), objectId(a.at("from"))},
                   readPlane(item.at("floor")), readPlane(item.at("ceiling"))};
+        if (elevated) {
+            require(item.at("floorHeight").is_number() && item.at("ceilingHeight").is_number() &&
+                    item.at("solid").is_boolean(), "Invalid region geometry.");
+            card.space = {item.at("floorHeight").get<double>(),item.at("ceilingHeight").get<double>(),
+                          item.at("solid").get<bool>()};
+            require(card.space.valid(), "Invalid region heights.");
+            card.lower = catalogId(item.at("lower"));
+            card.upper = catalogId(item.at("upper"));
+            card.sides = catalogId(item.at("sides"));
+        }
         require(cards.emplace(objectId(item.at("id")), card).second, "Duplicate face ID.");
     }
     restoreDrawing(level, std::move(net), std::move(vertical), std::move(cards));
@@ -187,15 +212,25 @@ void encodeDrawing(Json& root, const LevelDocument& level) {
         if (found != drawing.vertical->panels.end()) {
             const auto& panel = found->second;
             wall = {{"id", to_string(panel.id)}, {"support", to_string(panel.support)},
-                    {"material", panel.material}, {"active", panel.active}};
+                    {"material", panel.material}, {"right",panel.back()}, {"active", panel.active}};
         }
-        edges.push_back({{"id", to_string(edge.id)}, {"a", to_string(edge.a)},
+        const auto value = [&](authoring::Finish kind) {
+            const auto it = drawing.vertical->overrides.find({edge.id,kind});
+            return it == drawing.vertical->overrides.end() ? Json(nullptr) : Json(it->second);
+        };
+        Json overrides{{"lower",value(authoring::Finish::Lower)},{"upper",value(authoring::Finish::Upper)},
+                       {"solid",value(authoring::Finish::Solid)}};
+        edges.push_back({{"overrides",std::move(overrides)},{"id", to_string(edge.id)}, {"a", to_string(edge.a)},
                          {"b", to_string(edge.b)}, {"wall", std::move(wall)}});
     }
-    for (const auto& [id,card] : drawing.faces)
+    for (const auto& [id,card] : drawing.faces) {
+        require(card.space.valid(),"Invalid region heights.");
         faces.push_back({{"id", to_string(id)}, {"anchor", {{"edge", to_string(card.anchor.edge)},
                          {"from", to_string(card.anchor.from)}}}, {"floor", encodePlane(card.floor)},
-                         {"ceiling", encodePlane(card.ceiling)}});
+                         {"ceiling", encodePlane(card.ceiling)}, {"floorHeight",card.space.floor},
+                         {"ceilingHeight",card.space.ceiling}, {"solid",card.space.solid},
+                         {"lower",card.lower}, {"upper",card.upper}, {"sides",card.sides}});
+    }
 }
 
 LevelDocument decode(const std::string& bytes, const fs::path& directory) {
@@ -215,10 +250,10 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
     require(root.contains("format") && root["format"] == format, "Expected a Vortex Editor Level file.");
     require(root.contains("version") && root["version"].is_number_unsigned() &&
             root["version"] >= 1 && root["version"] <= LevelDocument::version,
-            "Missing or unsupported level version. This editor supports versions 1 to 6.");
+            "Missing or unsupported level version. This editor supports versions 1 to 7.");
     const auto version = root["version"].get<unsigned>();
     const auto fieldCount = version < 4 ? version + 2 : version == 4 ? 7u : version == 5 ? 9u : 10u;
-    require(root.size() == fieldCount && (version == 6 || (root.contains("walls") && root["walls"].is_array())) &&
+    require(root.size() == fieldCount && (version >= 6 || (root.contains("walls") && root["walls"].is_array())) &&
             (version < 2 || root.contains("materials")) && (version < 3 || root.contains("planes")) &&
             (version < 4 || (root.contains("spriteResources") && root.contains("sprites"))) &&
             (version != 5 || (root.contains("surfaceMode") && root.contains("regions"))),
@@ -241,7 +276,7 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
         require(document.planes.valid(document.materials), "Use existing plane materials and a positive finite repeat period.");
     }
     if (version >= 4) readSprites(root, document);
-    if (version == 6) {
+    if (version >= 6) {
         readDrawing(root, document);
     } else if (version < 5) {
         // Older files only had infinite planes, including files without a planes block.

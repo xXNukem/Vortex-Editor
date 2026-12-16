@@ -203,7 +203,7 @@ void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
         if (error) ImGui::TextUnformatted(error_.c_str());
         else if (migrate) {
             const auto& level = tools.editor.document();
-            ImGui::TextWrapped("Create and open a new v6 copy of %s?", name.c_str());
+            ImGui::TextWrapped("Create and open a new v7 copy of %s?", name.c_str());
             ImGui::Text("%zu walls and %zu contours become %zu edges and %zu bounded faces.",
                         level.walls.size(), level.regions.size(), migration_->automatic->network->edges.size(),
                         migration_->automatic->faces.size());

@@ -4,6 +4,19 @@
 
 **Authority:** VORTEX-ARCH-001
 
+## Current regional path
+
+VE-014 established the base revision in `VORTEX_ENGINE_REVISION`. The current editor uses a locally extended installed SDK. [Build instructions](../README.md#local-editor-and-engine-pairing) give the tested source fingerprint. Pass `VORTEX_EDITOR_EXPECT_FINGERPRINT` to enforce it. The historical revision notes below describe their respective integration stages.
+
+- The SDL observer records device identity and pinch increments. The Dear ImGui backend delivers wheel deltas once. The viewport gates navigation and the same picking query drives hover and selection. Input profiles and walking preferences use the workspace handler. [Controls and v7](authoring.md) describe their scope.
+- `authoring::Drawing` retains one canonical network and separately shared panel state. Faces store absolute ranges and default trims. A panel maps the directed left and right sides to material numbers. The editor uses Vortex Core incidence and the existing subdivision and contact operations. It retains per-face associations when a loop reverses and when fragments are split. Conflicting merges require donors. Derived supports and collinear runs remain transient.
+- `WallEditor` publishes immutable before/after snapshots with stable selections. A height draft advances the space revision for live preview. Only commit creates history. Undo, redo, document reset and cancelled previews invalidate the corresponding snapshots. Plane material edits leave the XY network and collision data intact. Panel and trim edits rebind vertical geometry without subdivision. Catalog changes retire GPU material sources, mask changes reclassify runs, and sprite changes rebuild instances. Selection and 2D camera changes leave GPU resources resident.
+- `Elevations::rebuild` binds ordered ranges and directed sides. With all spaces at 0–64 and no solid, use the standard prepared scene, including two-sided material selection. Otherwise `Elevations::prepare` calls Vortex `first_person::appendBoundary` per compatible run on origin or binding changes. The unbounded side supplies no plane. Exterior edges copy the inside extent for physical surfaces. Exterior walking uses the default interval.
+- `Preview3D::drawScene` supplies ordered material pairs, `RegionLayer::elevations` and `MaskedWallLayer::bands`. CPU workers and GPU SceneMaterials execute their respective `renderWithRegions` entry points. Vortex owns intersection, clipping, horizontal projection, lighting, depth testing and composition. The GPU attachment is borrowed by SDL until resize or reset. The SDL texture view is destroyed before its backing scene. Only validation clients download image data.
+- `preview_navigation.cpp` uses Core vertical intersection and circle sliding. Editor policy supplies body, step and eye parameters. The preview locates each sprite base using the prepared region set and converts local Z to absolute Z before submitting instances, including flipped images. No gameplay policy crosses the engine boundary.
+
+The ARCH-013/014 ownership self-review is **COMPLIANT** for this path. Public inputs flow from the independent editor through installed Core, CPU and optional GPU targets. The editor owns UI, authoring, history, file format, camera policy and presentation orchestration. The engine owns reusable geometry, execution, resources and worker coordination. Neither dependency direction nor the architectural contract changed. See [validation evidence](ve016-validation.md) for coverage and unresolved platform checks.
+
 ## Purpose
 
 Vortex Editor is an independent, first-party application for editing existing Vortex-powered games and developing new games.
@@ -139,7 +152,7 @@ Version 6 stores `vertices` (ID and one double XY pair), `edges` (ID, canonical 
 
 The reader rebuilds a temporary drawing through Core. Each input must correspond to one unique canonical atom. Anchors must point along outer uses with distinct bounded faces on their left. The reader checks full coverage, IDs, counters and references, prepares the regions and derives physical supports before replacing the workspace. Selection, camera, history, local indices and render caches stay transient.
 
-Migration certifies historical contour rings against Core edge uses, then overlays walls through subdivision. `planarFaceParents` supplies finish inheritance. The first child keeps the source ID. A wall split keeps its initial ID on one fragment and shares its provenance across the others. Overlapping physical walls or uncertifiable matches stop conversion. [File controls](../README.md#vortex-editor-level-v6) describe the behavior change and copy policy.
+Migration certifies historical contour rings against Core edge uses, then overlays walls through subdivision. `planarFaceParents` supplies finish inheritance. The first child keeps the source ID. A wall split keeps its initial ID on one fragment and shares its provenance across the others. Overlapping physical walls or uncertifiable matches stop conversion. [File controls](../README.md#vortex-editor-level-v7) describe the behavior change and copy policy.
 
 ```cpp
 WallEditor editor;
@@ -228,7 +241,7 @@ CTest's `Preview3D` case renders an empty level and a rectangular room through t
 4. Existing games must not be forced to adopt the editor's project format.
 5. The editor must support game-specific adapters without introducing game-specific logic into Vortex.
 6. No universal ECS, physics system, scripting runtime, asset format or game loop may be imposed.
-7. The [.velevel working format](../README.md#vortex-editor-level-v6) belongs to the editor. Game import and export contracts remain open.
+7. The [.velevel working format](../README.md#vortex-editor-level-v7) belongs to the editor. Game import and export contracts remain open.
 8. Structural changes to Vortex require explicit owner approval under VORTEX-ARCH-001.
 
 ## First Development Milestone

@@ -62,6 +62,7 @@ void pollEvents(SDL_Window* window, Workspace& workspace) {
             preview.mouseDelta += event.motion.xrel;
             continue; // Relative look motion must not move ImGui's pointer.
         }
+        workspace.view.navigation.observe(event, id);
         ImGui_ImplSDL3_ProcessEvent(&event);
         const bool closing = event.type == SDL_EVENT_QUIT ||
             (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == id);
@@ -69,6 +70,8 @@ void pollEvents(SDL_Window* window, Workspace& workspace) {
             event.type == SDL_EVENT_WINDOW_HIDDEN || event.type == SDL_EVENT_WINDOW_MINIMIZED) &&
             event.window.windowID == id;
         if (closing || lostFocus) {
+            workspace.view.navigation.cancel("window deactivated");
+            if (workspace.tools.drag != WallTools::Part::None) workspace.tools.cancel();
             preview.release(window);
             if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
         }
@@ -127,9 +130,14 @@ void renderFrame(SDL_Renderer* renderer) {
 void shutdownUI(Workspace& workspace) {
     workspace.preview.release(workspace.window);
     const auto requested = workspace.preview.requested;
+    const double body = workspace.preview.bodyHeight, step = workspace.preview.maxStep;
+    const double eye = workspace.preview.eyeOffset;
     workspace.preview.resetGraphics();
     workspace.preview = {};
     workspace.preview.requested = requested;
+    workspace.preview.bodyHeight = body;
+    workspace.preview.maxStep = step;
+    workspace.preview.eyeOffset = eye;
     workspace.thumbnails.clear();
     workspace.spriteThumbnails.clear();
     ImGuiIO& io = ImGui::GetIO();

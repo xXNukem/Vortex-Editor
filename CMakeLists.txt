@@ -12,6 +12,10 @@ else()
     find_package(SDL3 3.2 CONFIG REQUIRED)
     find_package(Vortex CONFIG REQUIRED COMPONENTS CPU Core)
 endif()
+set(VORTEX_EDITOR_EXPECT_FINGERPRINT "" CACHE STRING "Optional installed Vortex source SHA-256")
+if(VORTEX_EDITOR_EXPECT_FINGERPRINT AND NOT Vortex_SOURCE_FINGERPRINT STREQUAL VORTEX_EDITOR_EXPECT_FINGERPRINT)
+    message(FATAL_ERROR "Vortex package fingerprint mismatch at ${Vortex_DIR}: ${Vortex_SOURCE_FINGERPRINT}")
+endif()
 find_package(PNG 1.6 REQUIRED)
 message(STATUS "Vortex CPU package ${Vortex_DIR} (${Vortex_SOURCE_FINGERPRINT})")
 find_package(nlohmann_json 3.12 CONFIG QUIET)
@@ -47,8 +51,8 @@ target_include_directories(imgui PUBLIC
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3)
 
-add_library(editor_ui STATIC src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp
-    src/preview.cpp src/materials.cpp src/walls.cpp src/authoring.cpp src/regions.cpp src/document.cpp src/document_ui.cpp)
+add_library(editor_ui STATIC src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp src/navigation.cpp src/picking.cpp
+    src/preview.cpp src/elevations.cpp src/preview_navigation.cpp src/materials.cpp src/walls.cpp src/authoring.cpp src/finishes.cpp src/region_inspector.cpp src/regions.cpp src/document.cpp src/document_ui.cpp)
 target_include_directories(editor_ui PUBLIC src)
 target_link_libraries(editor_ui PUBLIC SDL3::SDL3 imgui Vortex::CPU Vortex::Core PRIVATE PNG::PNG nlohmann_json::nlohmann_json)
 
@@ -76,6 +80,15 @@ if(BUILD_TESTING)
     if(VORTEX_EDITOR_GPU)
         add_test(NAME PreviewGPU COMMAND PreviewTests --gpu)
         set_tests_properties(PreviewGPU PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    set(showcase "${CMAKE_CURRENT_SOURCE_DIR}/examples/VE-016/VerticalShowcase.velevel")
+    add_executable(ShowcaseTests tests/showcase.cpp)
+    target_link_libraries(ShowcaseTests PRIVATE editor_ui)
+    add_test(NAME ShowcaseCPU COMMAND ShowcaseTests "${showcase}")
+    if(VORTEX_EDITOR_GPU)
+        add_test(NAME ShowcaseGPU COMMAND ShowcaseTests "${showcase}" --gpu)
+        set_tests_properties(ShowcaseGPU PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     add_executable(MaterialTests tests/materials.cpp)

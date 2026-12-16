@@ -50,7 +50,7 @@ struct SpriteObject {
 };
 
 struct LevelDocument {
-    static constexpr unsigned version = 6;
+    static constexpr unsigned version = 7;
     unsigned legacyVersion = 5;
     std::map<WallId, Wall> walls;
     Materials materials;
@@ -58,7 +58,7 @@ struct LevelDocument {
     Regions regions;
     SpriteResources spriteResources;
     std::map<SpriteId, SpriteObject> sprites;
-    // v6. Legacy geometry maps stay empty in this mode.
+    // v6 and v7. Legacy geometry maps stay empty in this mode.
     std::shared_ptr<const authoring::Drawing> automatic;
     authoring::Ids next;
     SpriteId nextSprite = 1;
@@ -132,7 +132,10 @@ public:
     void select(WallId id);
     bool create(Point2D a, Point2D b);
     bool preview(Point2D a, Point2D b, std::optional<std::uint16_t> material = {});
-    void cancel() { draft_.reset(); spriteDraft_.reset(); }
+    vortex::VerticalRange space(RegionId id) const;
+    bool previewSpace(authoring::SetSpace change);
+    std::uint64_t spaceRevision() const { return spaceRevision_; }
+    void cancel();
     void commit();
     void eraseSelected();
 
@@ -188,6 +191,8 @@ private:
     LevelPlanes savedPlanes_;
     WallId next_ = 1, selection_ = 0;
     std::optional<Wall> draft_;
+    std::optional<authoring::SetSpace> spaceDraft_;
+    std::uint64_t spaceRevision_ = 0;
     std::deque<Change> history_;
     std::size_t cursor_ = 0;
 };

@@ -57,11 +57,11 @@ void buildSupports(const Network& net, Vertical& vertical) {
         const Panel& panel = it->second;
         auto& previous = last[panel.support];
         const auto a = net.vertices.at(edge.a), b = net.vertices.at(edge.b);
-        if (previous && previous->material == panel.material && same(previous->b, a) &&
+        if (previous && previous->material == panel.material && previous->right == panel.right && same(previous->b, a) &&
             vortex::contourSide(previous->a, a, b) == 0) {
             previous->b = b;
         } else {
-            previous = &walls.emplace(panel.id, Wall{panel.id, a, b, panel.material}).first->second;
+            previous = &walls.emplace(panel.id, Wall{panel.id, a, b, panel.material,panel.right}).first->second;
         }
     }
 }
@@ -121,7 +121,45 @@ struct Build {
         : old(previous), ids(counters), prior(*old.network), net(network), vertical(panels),
           cards(next.faces), chains(prior.edges.size()) {}
 
+    Edge joined{};
+    Index discard = std::numeric_limits<Index>::max();
+
+    void join(Join request) {
+        std::vector<Index> incident;
+        for (Index i = 0; i < prior.edges.size(); ++i) {
+            const auto e = prior.edges[i];
+            if (e.a == request.vertex || e.b == request.vertex) incident.push_back(i);
+        }
+        if (incident.size() != 2) throw Issue{Error::Ambiguous};
+        if (request.keep == prior.edges[incident[1]].id) std::swap(incident[0],incident[1]);
+        joined = prior.edges[incident[0]];
+        discard = incident[1];
+        const auto other = prior.edges[discard];
+        if (request.keep && request.keep != joined.id) throw Issue{Error::Reference};
+        const auto& panels = old.vertical->panels;
+        auto a = panels.find(joined.id), b = panels.find(other.id);
+        if ((a == panels.end()) != (b == panels.end())) throw Issue{Error::Ambiguous};
+        if (a != panels.end()) {
+            if (a->second.active != b->second.active) throw Issue{Error::Ambiguous};
+            const bool reversed = (joined.a == request.vertex) == (other.a == request.vertex);
+            if (!request.keep && (a->second.material != (reversed ? b->second.back() : b->second.material) ||
+                a->second.back() != (reversed ? b->second.material : b->second.back())))
+                throw Issue{Error::JoinFinish,0,joined.id,other.id};
+        }
+        for (auto finish : {Finish::Lower,Finish::Upper,Finish::Solid}) {
+            const auto& overrides = old.vertical->overrides;
+            auto l = overrides.find({joined.id,finish}), r = overrides.find({other.id,finish});
+            if (!request.keep && ((l == overrides.end()) != (r == overrides.end()) ||
+                (l != overrides.end() && l->second != r->second)))
+                throw Issue{Error::JoinFinish,0,joined.id,other.id};
+        }
+        const auto far = other.a == request.vertex ? other.b : other.a;
+        if (joined.a == request.vertex) joined.a = far;
+        else joined.b = far;
+    }
+
     void normalize(const Operation& operation) {
+        if (const auto* request = std::get_if<Join>(&operation)) join(*request);
         const auto* add = std::get_if<Add>(&operation);
         const auto* remove = std::get_if<Remove>(&operation);
         const auto* move = std::get_if<Move>(&operation);
@@ -136,8 +174,8 @@ struct Build {
             return entry.first->second;
         };
         for (Index i = 0; i < prior.edges.size(); ++i) {
-            if (i == skip) continue;
-            const auto& edge = prior.edges[i];
+            if (i == skip || i == discard) continue;
+            const auto edge = prior.edges[i].id == joined.id ? joined : prior.edges[i];
             sources.push_back(i);
             segments.push_back({endpoint(edge.a), endpoint(edge.b)});
         }
@@ -183,6 +221,10 @@ struct Build {
             segments.push_back({end(add->a, add->contactA, 0), end(add->b, add->contactB, add->contactA ? 1 : 0)});
         }
         build();
+        if (std::holds_alternative<Split>(operation) && graph.vertices.size() != prior.vertices.size()+1)
+            throw Issue{Error::Geometry};
+        if (joined.id && (graph.vertices.size()+1 != prior.vertices.size() ||
+                          graph.edges.size()+1 != prior.edges.size())) throw Issue{Error::Ambiguous};
         vertices.resize(graph.vertices.size());
         for (const auto& [id, point] : input) {
             auto& target = vertices.at(graph.inputVertices.at(point));
@@ -222,7 +264,7 @@ struct Build {
         }
         net.edges.resize(graph.edges.size());
         for (Index i = 0; i < chains.size(); ++i) {
-            const auto& source = prior.edges[i];
+            const auto source = prior.edges[i].id == joined.id ? joined : prior.edges[i];
             VertexId start = source.a;
             for (Index j = 0; j < chains[i].size(); ++j) {
                 const auto piece = chains[i][j];
@@ -232,9 +274,15 @@ struct Build {
                     throw Issue{Error::Ambiguous, source.id};
                 start = vertices[piece.reversed ? e.a : e.b];
                 edge = {j ? take(ids.edge) : source.id, vertices[e.a], vertices[e.b]};
+                for (auto finish : {Finish::Lower,Finish::Upper,Finish::Solid}) {
+                    const auto item = old.vertical->overrides.find({source.id,finish});
+                    if (item != old.vertical->overrides.end())
+                        vertical.overrides.emplace(Trim{edge.id,finish},item->second);
+                }
                 const auto it = old.vertical->panels.find(source.id);
                 if (it != old.vertical->panels.end()) {
                     auto panel = it->second;
+                    if (piece.reversed) panel.assign(panel.back(),panel.material);
                     if (j) panel.id = take(ids.wall);
                     if (i == cut && j >= begin && j < end) panel.active = false;
                     vertical.panels.emplace(edge.id, panel);
@@ -308,8 +356,9 @@ struct Build {
             Face card{firstAnchor(net, i)};
             if (parents[i]) {
                 const auto& parent = old.faces.at(prior.faceIds[parents[i]]);
-                card.floor = parent.floor;
-                card.ceiling = parent.ceiling;
+                const auto anchor = card.anchor;
+                card = parent;
+                card.anchor = anchor;
             }
             publishFace(i, take(ids.face), card);
         }
@@ -344,11 +393,27 @@ struct Build {
                 const auto valid = [&](RegionId id) { return !id || id == group.front() || id == group.back(); };
                 if (!valid(remove.floorFrom) || !valid(remove.ceilingFrom)) throw Issue{Error::Reference};
                 Issue conflict{Error::Merge, remove.edge, group.front(), group.back()};
-                conflict.floorConflict = !remove.floorFrom && !(card.floor == other.floor);
-                conflict.ceilingConflict = !remove.ceilingFrom && !(card.ceiling == other.ceiling);
+                conflict.floorConflict = !remove.floorFrom && (!(card.floor == other.floor) ||
+                    card.space.floor != other.space.floor || card.space.solid != other.space.solid ||
+                    card.lower != other.lower || card.sides != other.sides);
+                conflict.ceilingConflict = !remove.ceilingFrom && (!(card.ceiling == other.ceiling) ||
+                    card.space.ceiling != other.space.ceiling || card.upper != other.upper);
                 if (conflict.floorConflict || conflict.ceilingConflict) throw conflict;
-                if (remove.floorFrom) card.floor = old.faces.at(remove.floorFrom).floor;
-                if (remove.ceilingFrom) card.ceiling = old.faces.at(remove.ceilingFrom).ceiling;
+                if (remove.floorFrom) {
+                    const auto& donor = old.faces.at(remove.floorFrom);
+                    card.floor = donor.floor;
+                    card.space.floor = donor.space.floor;
+                    card.space.solid = donor.space.solid;
+                    card.lower = donor.lower;
+                    card.sides = donor.sides;
+                }
+                if (remove.ceilingFrom) {
+                    const auto& donor = old.faces.at(remove.ceilingFrom);
+                    card.ceiling = donor.ceiling;
+                    card.space.ceiling = donor.space.ceiling;
+                    card.upper = donor.upper;
+                }
+                if (!card.space.valid()) throw Issue{Error::Geometry};
             }
             const auto& ring = net.topology.faces[i].outer;
             const auto found = std::find_if(ring.begin(), ring.end(), [&](auto use) {
@@ -378,6 +443,8 @@ struct Build {
                     cycle.push_back(p);
                 }
             }
+            if (cycle.empty()) throw Issue{Error::Ambiguous};
+            start %= cycle.size();
             for (bool reverse : {false,true}) {
                 const auto first = cycle[start];
                 const auto candidate = left(net, {first.edge, first.reversed != reverse});
@@ -400,6 +467,20 @@ struct Build {
             }
             if (!cards.count(id)) throw Issue{Error::Ambiguous, card.anchor.edge, id};
         }
+        // A whole loop can turn inside out even when a particular atom's
+        // endpoints stay put. Bind the saved finishes to the surviving rooms.
+        for (Index i = 0; i < chains.size(); ++i) {
+            const auto before = prior.topology.sides[i];
+            if (before.left == before.right) continue;
+            for (auto part : chains[i]) {
+                const auto after = net.topology.sides[part.edge];
+                const auto l = prior.faceIds[part.reversed ? before.right : before.left];
+                const auto r = prior.faceIds[part.reversed ? before.left : before.right];
+                if (l != net.faceIds[after.right] || r != net.faceIds[after.left]) continue;
+                auto it = vertical.panels.find(net.edges[part.edge].id);
+                if (it != vertical.panels.end()) it->second.assign(it->second.back(),it->second.material);
+            }
+        }
     }
 
     void prepare(const Operation& operation, Index maxUses) {
@@ -407,7 +488,7 @@ struct Build {
         if (!vortex::extractPlanarFaces(graph, net.topology, &issue.topology)) throw issue;
         net.faceIds.resize(net.topology.faces.size());
         if (const auto* remove = std::get_if<Remove>(&operation)) coarsen(*remove);
-        else if (std::holds_alternative<Move>(operation)) deform();
+        else if (joined.id || std::holds_alternative<Move>(operation)) deform();
         else refine();
 
         prepareRegions(net, graph, cards, maxUses);
@@ -429,15 +510,18 @@ bool Drawing::operator==(const Drawing& other) const {
     }
     const auto& a = vertical->panels;
     const auto& b = other.vertical->panels;
+    if (vertical != other.vertical && vertical->overrides != other.vertical->overrides) return false;
     return (vertical == other.vertical || std::equal(a.begin(), a.end(), b.begin(), b.end(),
         [](const auto& x, const auto& y) {
             const auto& p = x.second;
             const auto& q = y.second;
-            return std::tie(x.first,p.id,p.support,p.material,p.active) ==
-                   std::tie(y.first,q.id,q.support,q.material,q.active);
+            return std::tie(x.first,p.id,p.support,p.material,p.active,p.right) ==
+                   std::tie(y.first,q.id,q.support,q.material,q.active,q.right);
         })) && std::equal(faces.begin(), faces.end(), other.faces.begin(), other.faces.end(),
         [](const auto& x, const auto& y) {
-            return x.first == y.first && x.second.floor == y.second.floor && x.second.ceiling == y.second.ceiling;
+            return x.first == y.first && x.second.floor == y.second.floor && x.second.ceiling == y.second.ceiling &&
+                x.second.space == y.second.space && x.second.lower == y.second.lower &&
+                x.second.upper == y.second.upper && x.second.sides == y.second.sides;
         });
 }
 } // namespace authoring
@@ -470,17 +554,40 @@ bool WallEditor::author(const authoring::Operation& operation, authoring::Issue*
             auto& card = next->faces.at(paint->face);
             card.floor = paint->floor;
             card.ceiling = paint->ceiling;
+        } else if (const auto* space = std::get_if<SetSpace>(&operation)) {
+            if (!space->space.valid()) throw Issue{Error::Geometry};
+            next->faces = current->faces;
+            next->faces.at(space->face).space = space->space;
+        } else if (const auto* trim = std::get_if<PaintTrim>(&operation)) {
+            next->faces = current->faces;
+            if (trim->edge) findEdge(*current->network,trim->edge);
+            paintTrim(*next,*trim);
+        } else if (std::holds_alternative<PaintWalls>(operation) || std::holds_alternative<PaintSide>(operation)) {
+            auto vertical = std::make_shared<Vertical>();
+            vertical->panels = current->vertical->panels;
+            vertical->overrides = current->vertical->overrides;
+            paintPanels(*current,*vertical,operation);
+            buildSupports(*current->network,*vertical);
+            next->vertical = std::move(vertical);
+            next->faces = current->faces;
+        } else if (const auto* removal = std::get_if<ErasePanel>(&operation)) {
+            auto vertical = std::make_shared<Vertical>(*current->vertical);
+            if (!vertical->panels.erase(removal->edge)) throw Issue{Error::Reference};
+            buildSupports(*current->network,*vertical);
+            next->vertical = std::move(vertical);
+            next->faces = current->faces;
         } else if (const auto* wall = std::get_if<SetWall>(&operation)) {
             findEdge(*current->network, wall->edge);
             auto vertical = std::make_shared<Vertical>();
             vertical->panels = current->vertical->panels;
+            vertical->overrides = current->vertical->overrides;
             auto& panel = vertical->panels[wall->edge];
             if (!panel.id) {
                 if (!wall->active) return true;
                 panel.id = panel.support = take(counters.wall);
             }
             panel.active = wall->active;
-            if (wall->material) panel.material = *wall->material;
+            if (wall->material) panel.assign(*wall->material,*wall->material);
             buildSupports(*current->network, *vertical);
             next->vertical = std::move(vertical);
             next->faces = current->faces;
@@ -496,7 +603,9 @@ bool WallEditor::author(const authoring::Operation& operation, authoring::Issue*
             next->vertical = std::move(vertical);
         }
         if (*next == *current) return true;
-        const auto pickAfter = contains(*next, picked_) ? picked_ : Selection{};
+        auto pickAfter = contains(*next, picked_) ? picked_ : Selection{};
+        if (std::holds_alternative<Split>(operation))
+            pickAfter = {Kind::Vertex,document_.next.vertex};
         if (!record(DrawingChange{current, next, picked_, pickAfter})) return false;
         document_.next = counters;
         return true;
@@ -583,6 +692,7 @@ void restoreDrawing(LevelDocument& level, authoring::Network net, authoring::Ver
     net.faceIds.resize(net.topology.faces.size());
     for (const auto& [id, card] : faces) {
         check(id, next.face);
+        if (!card.space.valid()) throw std::runtime_error("Invalid region heights.");
         if (!card.floor.valid(level.materials) || !card.ceiling.valid(level.materials))
             throw std::runtime_error("Missing face material.");
         const auto it = indices.find(card.anchor.edge);

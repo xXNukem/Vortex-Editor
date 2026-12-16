@@ -93,20 +93,21 @@ The aim is to provide a practical, native environment for both:
 Draw walls to generate bounded floors and ceilings, place sprites on a 2D grid, preview them with Vortex Engine on CPU or GPU and save or reopen one Vortex Editor level at a time.
 
 
-## Pinned Vortex Engine revision
+## Local editor and engine pairing
 
-The consolidated editor build uses Vortex Engine revision
-[`96736e304489c7b478d3372a9f0dd10977bb9981`](https://github.com/xXNukem/Vortex-Engine/commit/96736e304489c7b478d3372a9f0dd10977bb9981).
+The VE-014 base in `VORTEX_ENGINE_REVISION` is
+[`ff82b85eeefd87801625bf3c86aae8f30bf57dd7`](https://github.com/xXNukem/Vortex-Engine/commit/ff82b85eeefd87801625bf3c86aae8f30bf57dd7).
+VE-015 and VE-016 require the accompanying local Vortex Engine changes. The tested SDK source manifest SHA-256 is
+`a6fad8c393498a5110328832539b0e3a5764004f6b260af2b58b4ea3f8be69c5`.
+The definitive Git revision is pending. Rebuild and install the matching sources before configuring the editor.
 
-The exact source revision is recorded in `VORTEX_ENGINE_REVISION`.
-Build and install Vortex from this revision before configuring the editor
-with `Vortex_DIR`. CPU and optional GPU builds use the public Vortex package.
+See the [authoring guide](docs/authoring.md) for navigation, vertex editing, room finishes, heights, v7 and manual checks. Open the [Vertical Showcase](examples/VE-016/README.md) to walk the stairs and explore the two rooms. [Validation notes](docs/ve016-validation.md) record the local measurements and platform coverage.
 
 ## Build and run
 
 Use CMake 3.21+, a C++17 compiler, SDL 3.2+ with its CMake package, libpng 1.6+ with the simplified API and the pinned Dear ImGui docking submodule. CMake uses an installed nlohmann_json 3.12 package when available. Otherwise the first configure downloads version 3.12.0 and verifies its SHA-256 digest.
 
-The editor requires an installed Vortex Engine package with CPU, Core, the VE-012D.2C planar and regional APIs (`extractPlanarFaces`, `planes::RegionSet::replaceFaces` and `RenderWorkers::renderWithRegions`) and the VE-011A masked wall API (`first_person::MaskedWallLayer` and `RenderWorkers::composeMaskedWalls`). Reinstall the updated engine and rebuild consumers together because the layout of `SceneStyle` changed. CPU is the default build option. The [GPU preview](docs/engine-integration.md#gpu-preview) also requires SDL 3.4+ and a Vortex package with regional GPU support. The following commands assume a separate [Vortex Engine](https://github.com/xXNukem/Vortex-Engine) checkout at `../VortexEngine`. Adjust the source path to match your checkout. To reuse an installation, skip the engine build and set `Vortex_DIR` to the directory containing `VortexConfig.cmake`.
+The editor requires an installed Vortex Engine package with CPU, Core, the VE-012D.2C planar and regional APIs (`extractPlanarFaces`, `planes::RegionSet::replaceFaces` and `RenderWorkers::renderWithRegions`) and the VE-011A masked wall API (`first_person::MaskedWallLayer` and `RenderWorkers::composeMaskedWalls`). Reinstall the updated engine and rebuild consumers together with the new `RegionLayer::elevations`, `MaskedWallLayer::bands` and `VerticalRange` APIs. CPU is the default build option. The [GPU preview](docs/engine-integration.md#gpu-preview) also requires SDL 3.4+ and a Vortex package with regional GPU support. The following commands assume a separate [Vortex Engine](https://github.com/xXNukem/Vortex-Engine) checkout at `../VortexEngine`. Adjust the source path to match your checkout. To reuse an installation, skip the engine build and set `Vortex_DIR` to the directory containing `VortexConfig.cmake`.
 
 For a GPU build on macOS, run these commands from the editor repository root.
 
@@ -116,6 +117,7 @@ cmake -S ../VortexEngine -B build/sdk-gpu -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/sdk-gpu --parallel
 cmake --install build/sdk-gpu --prefix "$PWD/build/gpu-package"
 cmake -S . -B build/gpu -DCMAKE_BUILD_TYPE=Release -DVORTEX_EDITOR_GPU=ON \
+  -DVORTEX_EDITOR_EXPECT_FINGERPRINT=a6fad8c393498a5110328832539b0e3a5764004f6b260af2b58b4ea3f8be69c5 \
   -DVortex_DIR="$PWD/build/gpu-package/lib/cmake/Vortex"
 cmake --build build/gpu --parallel
 ctest --test-dir build/gpu --output-on-failure
@@ -162,7 +164,7 @@ Drag tabs to move or dock panels and drag dividers to resize them. **View** togg
 
 ### 2D viewport
 
-Scroll over the canvas to zoom around the pointer. Drag with the middle mouse button to pan. **Center** returns to the origin at the current zoom. The bottom bar shows world coordinates, the minor grid interval in world units and the camera zoom. Every fourth line is a major division.
+Choose **View → Navigation**. Trackpad scroll pans in two axes. Pinch zooms at the cursor when SDL reports the gesture. A mouse wheel zooms vertically and pans horizontally with tilt or Shift. Cmd/Ctrl + wheel zooms in either profile. Pan with middle drag or Space + left drag. **Center** returns to the origin at the current zoom. The bottom bar shows world coordinates, the minor grid interval in world units and the camera zoom. Every fourth line is a major division.
 
 `src/viewport.cpp` uses double precision with X increasing rightward and Y upward. At 100% camera zoom and 100% UI scale, one world unit spans one logical screen unit. The camera keeps its center and zoom through resizing, docking and UI scale changes. Camera state lasts for the session.
 
@@ -171,13 +173,14 @@ Scroll over the canvas to zoom around the pointer. Drag with the middle mouse bu
 | Control | Action |
 | --- | --- |
 | **Wall** (`W`) | Click the first endpoint, then click the second to commit. Each pair is one edit. Crossings and junctions split the affected edges. |
+| **Region** (`R`) | Draw connected open boundaries. Click the first vertex to close a loop, or press Enter to finish a chain. |
 | **Select** (`V`) | Click a wall or face, or drag a shared vertex. Shift targets faces. Alt targets edges. Click empty space to deselect. |
 | **Snap** (`G`) | Toggle grid snapping. Choose a world interval from 1 to 128 in powers of two. The default is 32. |
 | **Escape** | Cancel the pending wall, drag or field edit. |
-| **Delete** or **Backspace** | Remove the selected boundary or sprite. Legacy regions can also be deleted. |
+| **Delete** or **Backspace** | Join a compatible vertex, remove a physical panel or sprite, or remove the selected geometric boundary. Legacy regions can also be deleted. |
 | **Edit → Undo / Redo** | Press Cmd+Z / Cmd+Shift+Z on macOS or Ctrl+Z / Ctrl+Shift+Z on Windows. |
 
-Green marks the selection and blue shows a preview. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. A green ring shows the vertex or edge targeted by Wall. In legacy files dragging a wall body snaps its displacement. Zoom changes the visual grid independently. Inspector accepts exact coordinates even with Snap enabled. Press Enter or leave a field to commit.
+Gold highlights the hover target. Green marks the selection and blue shows a preview. Hold X to bypass snapping. Snap rounds pointer-created endpoints and endpoint moves in world coordinates. A green ring shows the vertex or edge targeted by Wall. In legacy files dragging a wall body snaps its displacement. Zoom hides crowded subdivisions and keeps the chosen interval. Inspector accepts exact vertex coordinates with Enter.
 
 Automatic edges link two shared vertices. A physical wall has its own 64-bit ID and takes the active material or palette ID 0. Edit the material number in Inspector. The editor rejects coincident endpoints and non-finite lengths. It keeps up to 128 changes, counting each drag or field edit once. A new change clears redo. Geometry and history stay separate from camera and workspace preferences.
 
@@ -191,7 +194,7 @@ Import and assign a PNG as usual to make a grille or fence. Wall textures and th
 
 Each image may use up to 16 MiB on disk, 4096 pixels per side and 4,194,304 pixels total. A level holds up to 512 materials and 512 sprite resources. Together they may use 128 MiB for source bytes, decoded RGB and binary masks. Fractional-alpha surface images also retain the separate RGB used by planes. The undo list also has a 128 MiB image budget, so large imports may shorten it.
 
-The preview fits the full image once across a wall and once from ceiling to floor. Drawing the endpoints in reverse or viewing the other side keeps the image readable from left to right. The image stretches when its aspect ratio differs from wall length divided by 64. Use a 2:1 image for a 128-unit wall to preserve proportions.
+The preview fits the full image once across a wall and once from ceiling to floor. Drawing the endpoints in reverse or viewing the other side keeps the image readable from left to right. The image stretches when its aspect ratio differs from wall length divided by its visible height. A 128 by 64 wall fits a 2:1 image.
 
 ### Floor and ceiling
 
@@ -203,6 +206,8 @@ Press Enter or leave a numeric field to apply one edit. **Reset surfaces** resto
 
 ### Automatic floors and ceilings
 
+Use **Region** to draw a walkable inset. Enclosed faces inherit finishes and heights. Shift-click a face to set **Floor Height**, **Ceiling Height**, **Solid**, **Walls**, lower and upper walls and horizontal materials in Inspector. A shared physical wall can have a separate finish toward each room. Select the wall for left and right controls or Alt-select an open step for per-edge overrides. Double-click to insert vertices or use **Insert Vertex** from the right-click menu. See [authoring](docs/authoring.md) for collision, snap, merge and history behavior.
+
 New starts with **Wall** active. Close a loop with two clicks per wall. Switch to **3D** to see its floor and ceiling. A complete divider creates two faces. A short partition stays a wall. A closed loop inside a room has its own finishes. Blue outlines show bounded faces and green highlights all boundaries of the selected face, including holes. The exterior has background colors only. Collision affects movement.
 
 - Select a vertex to edit X/Y or inspect incident edges. Moving it updates all attached geometry in one step. Ambiguous changes are rejected.
@@ -210,7 +215,7 @@ New starts with **Wall** active. Close a loop with two clicks per wall. Switch t
 - **Remove boundary** deletes the edge itself. A merge with different finishes asks for a floor and a ceiling. Cancel keeps both faces. Opening a loop to the exterior by removing an edge retires its face.
 - Try [Passage](examples/VE-012D.2EF/Passage.velevel) with the adjacent textures directory. Place the camera with **C** near (-188, -16) and drag right before entering 3D.
 
-### Drawing regions
+### Drawing historical regions
 
 These controls apply to historical levels only.
 
@@ -238,7 +243,7 @@ Choose **3D** in the Viewport toolbar. Click inside the image to capture the mou
 
 The initial view looks diagonally from the bounds midpoint. For a single wall, it faces the midpoint from one side. This framing works for rectangular rooms but does not detect enclosed space. Endpoint coordinates are read-only in 3D. Undo and redo remain available.
 
-**Collision** starts enabled. The camera slides along walls and stops at corners. Use **R** to set the radius to 4, 8 (default), 12 or 16 world units. Clear **Collision** to pass through walls. If an edit or a larger radius puts the camera inside a wall’s clearance, move away from the contact. If the center lies exactly on a wall, reposition in 2D or temporarily disable collision.
+**View → 3D Navigation** adjusts eye offset, body height and maximum step. **Collision** starts enabled. The camera slides along walls and stops at corners. Use **R** to set the radius to 4, 8 (default), 12 or 16 world units. Clear **Collision** to pass through walls. If an edit or a larger radius puts the camera inside a wall’s clearance, move away from the contact. If the center lies exactly on a wall, reposition in 2D or temporarily disable collision.
 
 ### Positioning the preview camera
 
@@ -261,11 +266,11 @@ The window title shows the file name and an asterisk when committed walls, mater
 
 Before New, Open, Exit or a window close, **Save** writes pending changes before continuing, **Don't Save** continues without writing, and **Cancel** stays in the editor. Cancelling a file dialog or failing to save stops the pending action. If Open fails, the current level remains available even after **Don't Save**. The editor displays errors in a modal dialog.
 
-#### Vortex Editor Level v6
+#### Vortex Editor Level v7
 
-New levels save as v6. Keep the adjacent `textures` directory with the file. See the [reconstruction contract](docs/engine-integration.md#automatic-geometry) for IDs, anchors and validation.
+Automatic documents save as [v7](docs/authoring.md#level-v7). Opening v6 preserves the level with 0–64 ranges and the original finish on both sides. Keep the adjacent `textures` directory with the file. See the [reconstruction contract](docs/engine-integration.md#automatic-geometry) for IDs, anchors and validation.
 
-Opening v1–v5 keeps the legacy tools and surfaces. Save retains the original format when it can represent every edit. Newer historical features require confirmation to write v5. **File → Migrate to automatic copy** previews the counts and creates a new v6 file at an unused path. Cancel leaves the original session intact. Migration makes every closed face finite. Explicit contours, including inactive ones, supply finishes first. Remaining faces use global finishes in Global mode or the regional defaults. Resolve overlapping physical walls before converting. The copy requires a destination supporting hard links for exclusive publication.
+Opening v1–v5 keeps the legacy tools and surfaces. Save retains the original format when it can represent every edit. Newer historical features require confirmation to write v5. **File → Migrate to automatic copy** previews the counts and creates a new v7 file at an unused path. Cancel leaves the original session intact. Migration makes every closed face finite. Explicit contours, including inactive ones, supply finishes first. Remaining faces use global finishes in Global mode or the regional defaults. Resolve overlapping physical walls before converting. The copy requires a destination supporting hard links for exclusive publication.
 
 #### Vortex Editor Level v5
 
@@ -322,7 +327,7 @@ Version 5 requires `surfaceMode` (`"global"` or `"regions"`) and a `regions` arr
 
 **View → UI Scale → Auto** is the default. Each frame, the editor divides SDL's window display scale by its pixel density to get the scale in window coordinates. Manual percentages (90–200%) multiply that value. On a scale change, the editor reapplies the base style and adjusts the embedded vector font. ImGui handles glyph density through its dynamic atlas. Mouse coordinates stay in window units and SDL_Renderer applies the framebuffer scale once.
 
-ImGui saves docking, panel visibility and zoom automatically in `workspace.ini` under `SDL_GetPrefPath("Vortex", "Vortex Editor")`, including on normal shutdown. On first launch the editor can import a docked or repositioned prototype layout from `imgui.ini` in the working directory. It leaves the original file untouched. Three overlapping, undocked prototype panels receive the default layout.
+ImGui saves navigation preferences, docking, panel visibility and UI scale automatically in `workspace.ini` under `SDL_GetPrefPath("Vortex", "Vortex Editor")`, including on normal shutdown. On first launch the editor can import a docked or repositioned prototype layout from `imgui.ini` in the working directory. It leaves the original file untouched. Three overlapping, undocked prototype panels receive the default layout.
 
 ### HiDPI validation
 

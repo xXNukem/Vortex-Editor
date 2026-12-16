@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
+#include <limits>
 #include <string>
 
 #define CHECK(condition) do { if (!(condition)) { \
@@ -27,7 +29,164 @@ static void checkPoint(Viewport2D::Point actual, Viewport2D::Point expected) {
     CHECK(std::abs(actual.y - expected.y) < 1e-8);
 }
 
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+static void checkQueuedPinch(SDL_Window* window, Workspace& workspace,
+                            const std::function<void()>& frame, Viewport2D::Point cursor) {
+    auto& view = workspace.view;
+    const auto saved = view;
+    const auto id = SDL_GetWindowID(window);
+    const auto pump = [&] {
+        pollEvents(window,workspace);
+        frame();
+    };
+    const auto focus = [&](SDL_EventType type) {
+        SDL_Event event{};
+        event.type = type;
+        event.window.windowID = id;
+        CHECK(SDL_PushEvent(&event));
+        pump();
+    };
+    const auto point = [&](double x, double y) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_MOUSE_MOTION;
+        event.motion.windowID = id;
+        event.motion.x = float(x);
+        event.motion.y = float(y);
+        CHECK(SDL_PushEvent(&event));
+        pump();
+    };
+    const auto pinch = [](SDL_EventType type, float scale = 0, SDL_WindowID target = 0) {
+        SDL_Event event{};
+        event.type = type;
+        event.pinch.windowID = target;
+        event.pinch.scale = scale;
+        CHECK(SDL_PushEvent(&event));
+    };
+    const auto burst = [&](SDL_WindowID target, float factor) {
+        pinch(SDL_EVENT_PINCH_BEGIN,0,target);
+        pinch(SDL_EVENT_PINCH_UPDATE,factor,target);
+        pinch(SDL_EVENT_PINCH_END,0,target);
+        pump();
+    };
+    focus(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    point(cursor.x,cursor.y);
+    const auto anchor = view.screenToWorld(cursor);
+    const auto expect = [&](double zoom) {
+        CHECK(std::abs(view.zoom()-zoom) < 1e-10);
+        checkPoint(view.worldToScreen(anchor),cursor);
+    };
+
+    // Cocoa sends window ID zero and magnification + 1 for each update.
+    // Send 153 updates through the real queue, including the last batch with END.
+    constexpr float scales[] = {1.024307f,1.035477f,1.052536f,1.067764f,1.081711f,
+                                1.098206f,1.102768f,.966675f,.968216f,.978012f,.972183f};
+    for (auto profile : {InputProfile::Automatic,InputProfile::Trackpad}) {
+        view = saved;
+        view.navigation.profile = profile;
+        double expected = saved.zoom();
+        pinch(SDL_EVENT_PINCH_BEGIN);
+        pump();
+        for (int i = 0; i < 153; ++i) {
+            const auto index = i % std::size(scales);
+            const float scale = scales[index];
+            expected *= scale;
+            pinch(SDL_EVENT_PINCH_UPDATE,scale);
+            if (index == 6 || index+1 == std::size(scales)) {
+                pump();
+                expect(expected);
+            }
+        }
+        pinch(SDL_EVENT_PINCH_END);
+        pump();
+        expect(expected);
+        pump();
+        expect(expected);
+    }
+
+    view = saved;
+    burst(id+1,2);
+    expect(saved.zoom());
+    // A neutral pinch still owns this frame, including a coincident wheel event.
+    pinch(SDL_EVENT_PINCH_BEGIN);
+    for (float scale : {2.f,0.f,-1.f,std::numeric_limits<float>::quiet_NaN(),.5f})
+        pinch(SDL_EVENT_PINCH_UPDATE,scale);
+    pinch(SDL_EVENT_PINCH_END);
+    SDL_Event wheel{};
+    wheel.type = SDL_EVENT_MOUSE_WHEEL;
+    wheel.wheel.windowID = id;
+    wheel.wheel.y = 3;
+    CHECK(SDL_PushEvent(&wheel));
+    pump();
+    expect(saved.zoom());
+    burst(id,1.25f);
+    expect(saved.zoom()*1.25);
+    view.navigation.zoom = 2;
+    burst(0,.5f);
+    expect(saved.zoom()*1.25*.25);
+    view.navigation.invertZoom = true;
+    burst(0,.5f);
+    expect(saved.zoom()*1.25);
+    burst(0,.001f);
+    expect(256);
+    burst(0,1000);
+    expect(1./64);
+    view = saved;
+    for (const char* name : {"Resources","Inspector"}) {
+        const auto center = ImGui::FindWindowByName(name)->InnerRect.GetCenter();
+        point(center.x,center.y);
+        pinch(SDL_EVENT_PINCH_BEGIN);
+        pinch(SDL_EVENT_PINCH_UPDATE,2);
+        pump();
+        point(cursor.x,cursor.y);
+        pinch(SDL_EVENT_PINCH_UPDATE,2);
+        pinch(SDL_EVENT_PINCH_END);
+        pump();
+        expect(saved.zoom());
+    }
+    pinch(SDL_EVENT_PINCH_BEGIN);
+    pinch(SDL_EVENT_PINCH_UPDATE,2);
+    focus(SDL_EVENT_WINDOW_FOCUS_LOST);
+    burst(0,2);
+    expect(saved.zoom());
+    focus(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    point(cursor.x,cursor.y);
+    pinch(SDL_EVENT_PINCH_UPDATE,2);
+    pinch(SDL_EVENT_PINCH_END);
+    pump();
+    expect(saved.zoom());
+    workspace.preview.active = true;
+    burst(0,2);
+    workspace.preview.active = false;
+    pump();
+    expect(saved.zoom());
+    view = saved;
+}
+#endif
+
 static void checkCamera() {
+    for (double scale : {1., 1.5, 2.}) {
+        Viewport2D map;
+        map.setCanvas({200,100},scale);
+        auto& n = map.navigation;
+        n.profile = InputProfile::Trackpad;
+        for (int i = 0; i < 100; ++i) n.wheel(map,30,40,.01,-.025,false,false);
+        checkPoint(map.center,{-10,-25});
+        n.wheel(map,30,40,0,1,false,false);
+        n.wheel(map,30,40,1,0,false,false);
+        checkPoint(map.center,{-20,-15});
+        CHECK(map.zoom() == 1);
+        auto anchor = map.screenToWorld({30,40});
+        n.wheel(map,30,40,0,6,false,true);
+        n.wheel(map,30,40,0,0,false,false,-3);
+        checkPoint(map.worldToScreen(anchor),{30,40});
+        CHECK(map.zoom() == std::exp2(.5));
+        n.profile = InputProfile::Mouse;
+        const auto initial = map.center;
+        n.wheel(map,30,40,0,1,true,false);
+        CHECK(map.center.x < initial.x && map.center.y == initial.y);
+        n.wheel(map,30,40,-1,0,false,false);
+        checkPoint(map.center,initial);
+    }
     Viewport2D view;
     view.setCanvas({400, 300}, 1);
     checkPoint(view.worldToScreen({-23.5, -12}), {376.5, 312});
@@ -59,6 +218,18 @@ static void checkCamera() {
 }
 
 static void checkHistory() {
+    WallTools tools;
+    Viewport2D map;
+    for (int step : {1,2,4,8,16,32,64,128}) {
+        tools.interval = map.snapStep = step;
+        checkPoint(tools.snapped({-.5*step,.5*step}),{-double(step),double(step)});
+        for (double zoom : {-36.,84.}) {
+            map.zoomAt({},zoom);
+            CHECK(std::fmod(map.gridStep(), step) == 0);
+        }
+    }
+    tools.bypass = true;
+    checkPoint(tools.snapped({1.25,-2.5}),{1.25,-2.5});
     WallEditor editor;
     CHECK(!editor.create({1, 2}, {1, 2}));
     CHECK(!editor.create({0, 0}, {INFINITY, 0}));
@@ -300,10 +471,101 @@ int main(int, char**) {
     checkLayout();
 
     auto& view = workspace.view;
+    view.navigation.profile = InputProfile::Mouse;
     auto& input = ImGui::GetIO();
     const auto midpoint = view.worldToScreen(view.center);
     const Viewport2D::Point cursor{std::floor(midpoint.x) - 80, std::floor(midpoint.y) + 32};
     input.AddMousePosEvent(cursor.x, cursor.y);
+    frame();
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    checkQueuedPinch(window,workspace,frame,cursor);
+#endif
+    // Pass the same events through SDL's backend and the viewport observer.
+    const auto savedView = view;
+    auto& nav = view.navigation;
+    nav.profile = InputProfile::Trackpad;
+    const auto windowId = SDL_GetWindowID(window);
+    const auto wheel = [&] {
+        SDL_Event value{};
+        value.type = SDL_EVENT_MOUSE_WHEEL;
+        value.wheel.windowID = windowId;
+        value.wheel.x = .25f;
+        value.wheel.y = .125f;
+        value.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
+        nav.observe(value,windowId);
+        CHECK(ImGui_ImplSDL3_ProcessEvent(&value));
+    };
+    wheel();
+    wheel();
+    frame();
+    checkPoint(view.center,{5,2.5});
+    CHECK(view.zoom() == 1);
+#if SDL_VERSION_ATLEAST(3,4,0)
+    const auto pinch = [&](SDL_EventType type, float scale) {
+        SDL_Event event{};
+        event.type = type;
+        event.pinch.windowID = windowId;
+        event.pinch.scale = scale;
+        nav.observe(event,windowId);
+    };
+    const auto beforePinch = view.screenToWorld(cursor);
+    pinch(SDL_EVENT_PINCH_BEGIN,1);
+    pinch(SDL_EVENT_PINCH_UPDATE,1.25f);
+    wheel();
+    frame();
+    CHECK(std::abs(view.zoom()-1.25) < 1e-8);
+    checkPoint(view.worldToScreen(beforePinch),cursor);
+    pinch(SDL_EVENT_PINCH_END,1);
+#endif
+    const auto held = view;
+    for (const auto* panel : {"Inspector","Resources"}) {
+        const auto center = ImGui::FindWindowByName(panel)->InnerRect.GetCenter();
+        input.AddMousePosEvent(center.x,center.y);
+        frame();
+        wheel();
+        frame();
+        input.AddMousePosEvent(cursor.x,cursor.y);
+        frame();
+        wheel();
+        frame();
+        checkPoint(view.center,held.center);
+        CHECK(view.zoom() == held.zoom());
+    }
+    input.AddMouseButtonEvent(ImGuiMouseButton_Middle,true);
+    frame();
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    lost.window.windowID = windowId;
+    CHECK(SDL_PushEvent(&lost));
+    pollEvents(window,workspace);
+    frame();
+    input.AddFocusEvent(true);
+    input.AddMousePosEvent(cursor.x+18,cursor.y+18);
+    frame();
+    input.AddMouseButtonEvent(ImGuiMouseButton_Middle,false);
+    frame();
+    checkPoint(view.center,held.center);
+    workspace.preview.active = true;
+    wheel();
+    frame();
+    workspace.preview.active = false;
+    frame();
+    checkPoint(view.center,held.center);
+    CHECK(view.zoom() == held.zoom());
+    input.AddKeyEvent(ImGuiKey_Space,true);
+    frame();
+    input.AddMouseButtonEvent(ImGuiMouseButton_Left,true);
+    frame();
+    input.AddMousePosEvent(cursor.x+46,cursor.y+29);
+    frame();
+    input.AddMouseButtonEvent(ImGuiMouseButton_Left,false);
+    frame();
+    input.AddKeyEvent(ImGuiKey_Space,false);
+    frame();
+    CHECK(view.center.x != held.center.x && view.center.y != held.center.y);
+    CHECK(view.zoom() == held.zoom() && !workspace.tools.first && !workspace.tools.editor.dirty());
+    view = savedView;
+    input.AddMousePosEvent(cursor.x,cursor.y);
     frame();
     const auto anchor = view.screenToWorld(cursor);
     input.AddMouseWheelEvent(0, 6);
@@ -315,9 +577,11 @@ int main(int, char**) {
     input.AddMousePosEvent(cursor.x + 42, cursor.y - 20);
     frame();
     checkPoint(view.worldToScreen(anchor), {cursor.x + 42, cursor.y - 20});
-    const auto panned = view.center;
+    const auto beforeExit = view.center;
     input.AddMousePosEvent(50, 180); // Resources
     frame();
+    const auto panned = view.center;
+    CHECK(panned.x != beforeExit.x);
     input.AddMouseButtonEvent(ImGuiMouseButton_Middle, false);
     frame();
     input.AddMouseWheelEvent(0, -6);
@@ -411,6 +675,7 @@ int main(int, char**) {
     ImGui::DockBuilderDockWindow("Inspector", ImGui::FindWindowByName("Viewport")->DockId);
     workspace.resources = false;
     workspace.zoomPercent = 125;
+    view.navigation.read("Navigation=2,1.25,2.25,1,0,1");
     frame();
     frame();
     shutdownUI(workspace);
@@ -422,6 +687,8 @@ int main(int, char**) {
     frame();
     CHECK(!workspace.resources && !ImGui::FindWindowByName("Resources"));
     CHECK(workspace.zoomPercent == 125);
+    CHECK(view.navigation.profile == InputProfile::Trackpad && view.navigation.zoom == 1.25f &&
+          view.navigation.scroll == 2.25f && view.navigation.invertX && view.navigation.invertZoom);
     CHECK(ImGui::GetStyle().FontScaleMain == original.FontScaleMain * 1.25f);
     auto* inspector = ImGui::FindWindowByName("Inspector");
     auto* viewport = ImGui::FindWindowByName("Viewport");

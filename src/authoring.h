@@ -3,6 +3,7 @@
 #include "materials.h"
 
 #include <vortex/core/geometry/planar_faces.h>
+#include <vortex/core/geometry/vertical_range.h>
 #include <vortex/core/geometry/planar_subdivision.h>
 #include <vortex/render/first_person/planes/plane_regions.h>
 
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -21,6 +23,7 @@ struct Wall {
     WallId id;
     Point2D a, b;
     std::uint16_t material = 0;
+    std::optional<std::uint16_t> right = {};
 
     double length() const;
     bool valid() const;
@@ -49,6 +52,12 @@ struct Panel {
     WallId id, support; // Original stroke, retained even if its first piece disappears.
     std::uint16_t material;
     bool active;
+    std::optional<std::uint16_t> right = {};
+    std::uint16_t back() const { return right.value_or(material); }
+    void assign(std::uint16_t left, std::uint16_t other) {
+        material = left;
+        right = left == other ? std::nullopt : std::optional<std::uint16_t>{other};
+    }
 };
 
 struct Anchor {
@@ -60,6 +69,8 @@ struct Face {
     Anchor anchor;
     PlaneSurface floor{{}, {94, 103, 111}};
     PlaneSurface ceiling{{}, {62, 77, 95}};
+    vortex::VerticalRange space{0,64};
+    std::uint16_t lower = 0, upper = 0, sides = 0;
 };
 
 // Immutable after publication. Only vertices and edges are authored.
@@ -72,7 +83,10 @@ struct Network {
     vortex::planes::RegionSet regions;
 };
 
+enum class Finish { Lower, Upper, Solid };
+using Trim = std::pair<EdgeId,Finish>;
 struct Vertical {
+    std::map<Trim,std::uint16_t> overrides;
     std::map<EdgeId, Panel> panels;
     std::map<WallId, Wall> supports; // Derived ray surfaces before camera preparation.
 };
@@ -99,22 +113,42 @@ struct Add {
 struct Split { EdgeId edge; Point2D at; };
 // Both cuts project onto one atomic edge. Keep its boundary throughout.
 struct OpenSpan { EdgeId edge; Point2D a, b; };
+struct ErasePanel { EdgeId edge; };
 struct SetWall {
     EdgeId edge;
     bool active;
     std::optional<std::uint16_t> material = {}; // Omit to keep the previous finish.
 };
+struct SetSpace { RegionId face; vortex::VerticalRange space; };
+struct PaintTrim {
+    RegionId face;
+    Finish finish;
+    std::optional<std::uint16_t> material;
+    EdgeId edge = 0;
+};
+struct PaintWalls { RegionId face; std::uint16_t material; };
+struct PaintSide { EdgeId edge; bool right; std::uint16_t material; };
+struct WallSummary {
+    std::size_t edges = 0, walls = 0, vertices = 0, neighbors = 0;
+    std::optional<std::uint16_t> material;
+    bool mixed = false;
+};
+WallSummary summarize(const Drawing&, RegionId);
+
 struct Remove {
     EdgeId edge;
     RegionId floorFrom = 0, ceilingFrom = 0; // Conflicting finishes require explicit donors.
 };
+void paintTrim(Drawing&, const PaintTrim&);
+struct Join { VertexId vertex; EdgeId keep = 0; };
 struct Move { VertexId vertex; Point2D point; };
 struct Paint { RegionId face; PlaneSurface floor, ceiling; };
-using Operation = std::variant<Add, Split, OpenSpan, SetWall, Remove, Move, Paint>;
+using Operation = std::variant<Add, Split, OpenSpan, SetWall, ErasePanel, Remove, Move, Join, Paint, PaintWalls, PaintSide, SetSpace, PaintTrim>;
+void paintPanels(const Drawing&, Vertical&, const Operation&);
 
 enum class Error {
     None, Inactive, Reference, Material, Coincidence, Geometry, Topology, Ambiguous,
-    Merge, Preparation, Exhausted, Allocation
+    Merge, JoinFinish, Preparation, Exhausted, Allocation
 };
 
 struct Issue {

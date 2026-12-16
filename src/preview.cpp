@@ -21,7 +21,6 @@ namespace fp = vortex::first_person;
 
 namespace {
 constexpr double wallHeight = 64;
-constexpr double eyeHeight = wallHeight / 2;
 
 // PlaneBank owns its two textures by value. Lend it the pixel vectors for the
 // synchronous draw, including any walls that use those same images. No other
@@ -97,7 +96,8 @@ void prepare(vortex::PreparedRayScene& scene, std::vector<vortex::PreparedRaySur
         const vortex::Point a{wall.a.x, wall.a.y}, b{wall.b.x, wall.b.y};
         auto surface = vortex::prepareRaySurface(a, b, origin, wall.material, 1.0);
         // U runs left to right on the visible side, independent of drawing order.
-        const auto material = level.materials.find(wall.material);
+        if (surface.facesCamera && wall.right) surface.material = *wall.right;
+        const auto material = level.materials.find(surface.material);
         if (!surface.facesCamera && material != level.materials.end())
             surface = vortex::prepareRaySurface(b, a, origin, wall.material, 1.0);
         if (material != level.materials.end() && material->second.masked()) masked.push_back(surface);
@@ -118,7 +118,11 @@ bool Preview3D::drawScene(const WallEditor& editor, const fp::View& view) {
         const auto it = materials.find(id);
         return it != materials.end() && it->second.image ? &it->second.image->indices : nullptr;
     }, &level.materials};
-    if (!masked.empty() && !frame.shared) style.maskedWalls = &cutouts;
+    auto regionalWalls = cutouts;
+    if (!elevations_.spaces.empty()) {
+        regionalWalls.bands = &elevations_.bands;
+        style.maskedWalls = &regionalWalls;
+    } else if (!masked.empty() && !frame.shared) style.maskedWalls = &cutouts;
     // A shared plane image needs a second pass. Request depth now and
     // defer cutouts and billboards until both planes are complete.
     const fp::SpriteLayer depthOnly{};
@@ -136,7 +140,8 @@ bool Preview3D::drawScene(const WallEditor& editor, const fp::View& view) {
         };
         if (level.automatic) bind(level.automatic->faces);
         else bind(level.regions);
-        const vortex::planes::RegionLayer regions{editor.regionSet(), pairs};
+        const vortex::planes::RegionLayer regions{editor.regionSet(), pairs,
+            elevations_.spaces.empty() ? nullptr : &elevations_.spaces};
         const bool ok =
 #ifdef VORTEX_EDITOR_GPU
             usingGpu ? gpu_->materials.renderWithRegions(gpu_->scene, view, style, regions, {1, 0}, gpu_->sources) :
@@ -171,27 +176,6 @@ bool Preview3D::drawScene(const WallEditor& editor, const fp::View& view) {
                  buffers.wallDepthColumns.data(), view.spriteReferenceHeight}, vortex::sprites::DepthInput::NoNaN);
     }
     return true;
-}
-
-void Preview3D::syncGeometry(const WallEditor& editor) {
-    if (geometryRevision_ == editor.revision()) return;
-    if (geometryRevision_ < editor.resetRevision()) autoFrame_ = true;
-    segments_.clear();
-    if (const auto& drawing = editor.document().automatic) {
-        const auto& net = *drawing->network;
-        segments_.reserve(net.edges.size());
-        for (const auto& edge : net.edges) {
-            const auto panel = drawing->vertical->panels.find(edge.id);
-            if (panel != drawing->vertical->panels.end() && panel->second.active)
-                segments_.push_back({net.vertices.at(edge.a), net.vertices.at(edge.b)});
-        }
-    } else {
-        segments_.reserve(editor.walls().size());
-        for (const auto& [id, wall] : editor.walls()) segments_.push_back({wall.a, wall.b});
-    }
-    geometryRevision_ = editor.revision();
-    // Frame a new drawing until its first preview or explicit placement.
-    if (autoFrame_) resetCamera(editor.document());
 }
 
 void Preview3D::syncSprites(const WallEditor& editor) {
@@ -229,70 +213,14 @@ void Preview3D::syncSprites(const WallEditor& editor) {
         const auto slot = slots_.find(sprite.resource);
         if (slot == slots_.end()) continue; // Missing PNG, still editable on the map.
         // Vortex mirrors the anchor too. Keep the authored Z at the bottom.
+        const auto space = spaceAt(sprite.position);
+        if (space.solid) continue;
+        const double z = space.floor + sprite.z;
         objects_.push_back({sprite.position.x, sprite.position.y,
-                            sprite.flipY ? sprite.z + sprite.height : sprite.z, sprite.height,
+                            sprite.flipY ? z + sprite.height : z, sprite.height,
                             slot->second, sprite.flipX, sprite.flipY});
     }
     spriteRevision_ = editor.spriteRevision();
-}
-
-bool Preview3D::overlaps(vortex::Point point) const {
-    for (const auto& wall : segments_) {
-        const auto nearest = vortex::closestSegmentPoint(wall.a, wall.b, point);
-        if (std::hypot(point.x - nearest.x, point.y - nearest.y) < slide.radius) return true;
-    }
-    return false;
-}
-
-bool Preview3D::place(vortex::CameraPose pose) {
-    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.angle) ||
-        (collision && overlaps({pose.x, pose.y}))) return false;
-    camera = pose;
-    autoFrame_ = false;
-    return true;
-}
-
-void Preview3D::resetCamera(const LevelDocument& level) {
-    camera = {};
-    if (level.supports().empty()) return;
-    const auto& first = level.supports().begin()->second;
-    Point2D low = first.a, high = first.a;
-    for (const auto& entry : level.supports()) {
-        for (auto point : {entry.second.a, entry.second.b}) {
-            low.x = std::min(low.x, point.x);
-            low.y = std::min(low.y, point.y);
-            high.x = std::max(high.x, point.x);
-            high.y = std::max(high.y, point.y);
-        }
-    }
-    // Look towards a corner from the bounds midpoint. No enclosure is implied.
-    camera = {low.x * .5 + high.x * .5, low.y * .5 + high.y * .5, vortex::math::pi / 4};
-    if (level.supports().size() == 1 || low.x == high.x || low.y == high.y) {
-        camera.angle = std::atan2(first.b.y - first.a.y, first.b.x - first.a.x) + vortex::math::pi / 2;
-        camera.x -= wallHeight * std::cos(camera.angle);
-        camera.y -= wallHeight * std::sin(camera.angle);
-    }
-}
-
-void Preview3D::navigate(const WallEditor& editor, double forward, double right, double seconds) {
-    syncGeometry(editor);
-    if (mouseDelta == 0 && forward == 0 && right == 0) return;
-    autoFrame_ = false;
-    constexpr double speed = 96; // World units per second.
-    constexpr double radiansPerUnit = .003;
-    camera.angle = std::remainder(camera.angle - std::exchange(mouseDelta, 0.) * radiansPerUnit,
-                                  2 * vortex::math::pi);
-    const double step = speed * std::clamp(seconds, 0., .1) / std::max(1., std::hypot(forward, right));
-    const double x = std::cos(camera.angle), y = std::sin(camera.angle);
-    const vortex::Point motion{step * (forward * x + right * y), step * (forward * y - right * x)};
-    if (collision) {
-        const auto next = vortex::slideCircle(segments_, {camera.x, camera.y}, motion, slide);
-        camera.x = next.x;
-        camera.y = next.y;
-    } else {
-        camera.x += motion.x;
-        camera.y += motion.y;
-    }
 }
 
 void Preview3D::release(SDL_Window* window) {
@@ -331,7 +259,9 @@ bool Preview3D::updateGpu(const WallEditor& editor, const fp::View& view, SDL_Re
         gpu_ = std::make_unique<GpuScene>(device);
     }
     const auto& level = editor.document();
-    if (gpu_->catalog != editor.catalogRevision() || gpu_->walls != editor.revision()) {
+    if (gpu_->catalog != editor.catalogRevision() || gpu_->walls != editor.revision() ||
+        gpu_->spaces != editor.spaceRevision()) {
+        gpu_->spaces = editor.spaceRevision();
         // Only catalog changes can retire immutable images or reuse their addresses.
         if (gpu_->catalog != editor.catalogRevision()) gpu_->materials.invalidate();
         gpu_->catalog = editor.catalogRevision();
@@ -345,8 +275,15 @@ bool Preview3D::updateGpu(const WallEditor& editor, const fp::View& view, SDL_Re
                 if (!material.image->straight.pixels.empty()) sources.push_back({&material.image->straight});
             }
         }
-        for (const auto& [id, wall] : level.supports())
+        for (const auto& edge : elevations_.boundaries) {
+            for (const auto* side : {&edge.left,&edge.right})
+                for (auto material : {side->lower,side->upper,side->solid})
+                    if (!level.materials.count(material)) sources.push_back({nullptr,materialColor(material)});
+        }
+        for (const auto& [id, wall] : level.supports()) {
             if (!level.materials.count(wall.material)) sources.push_back({nullptr, materialColor(wall.material)});
+            if (wall.right && !level.materials.count(*wall.right)) sources.push_back({nullptr, materialColor(*wall.right)});
+        }
     }
     if (!SDL_FlushRenderer(renderer) || !drawScene(editor, view)) return false;
     if (texture) return true;
@@ -371,18 +308,27 @@ bool Preview3D::update(const WallEditor& editor, SDL_Renderer* renderer, int wid
     retireDocument(editor);
     syncGeometry(editor);
     const auto& level = editor.document();
-    if (!level.supports().empty()) autoFrame_ = false;
+    if (!level.supports().empty() || editor.regionSet().size()) autoFrame_ = false;
 
-    const bool prepareWalls = !texture || renderedRevision_ != editor.revision() ||
+    const bool prepareWalls = !texture || renderedSpace_ != editor.spaceRevision() || renderedRevision_ != editor.revision() ||
                               maskRevision_ != editor.maskRevision() ||
                               camera.x != rendered_.x || camera.y != rendered_.y;
     const bool resize = !texture || width != texture->w || height != texture->h;
-    const bool spritesChanged = spriteRevision_ != editor.spriteRevision();
+    const double eyeHeight = eyeZ();
+    const bool spritesChanged = spriteRevision_ != editor.spriteRevision() ||
+                                renderedSpace_ != editor.spaceRevision();
     if (spritesChanged) syncSprites(editor);
-    if (!spritesChanged && !resize && !prepareWalls && camera.angle == rendered_.angle &&
+    if (!spritesChanged && !resize && !prepareWalls && renderedEye_ == eyeHeight && camera.angle == rendered_.angle &&
         materialRevision_ == editor.materialRevision()) return true;
     if (resize) texture.reset();
-    if (prepareWalls) prepare(scene, maskedWalls_, level, {camera.x, camera.y});
+    if (prepareWalls) {
+        if (elevations_.spaces.empty()) prepare(scene,maskedWalls_,level,{camera.x,camera.y});
+        else {
+            scene.walls.clear();
+            maskedWalls_.clear();
+            elevations_.prepare(level,{camera.x,camera.y});
+        }
+    }
     const auto projection = fp::standardProjection(width, height, camera.angle, eyeHeight, fov);
     const fp::View view{camera, projection.columns, wallHeight, projection.planeAndSpriteFocal,
                         scene, nullptr, {0.35, 160}};
@@ -412,8 +358,10 @@ bool Preview3D::update(const WallEditor& editor, SDL_Renderer* renderer, int wid
         }
     }
     renderedRevision_ = editor.revision();
+    renderedSpace_ = editor.spaceRevision();
     materialRevision_ = editor.materialRevision();
     maskRevision_ = editor.maskRevision();
+    renderedEye_ = eyeHeight;
     rendered_ = camera;
     return true;
 }
@@ -471,7 +419,7 @@ void drawPreview(Preview3D& preview, const WallEditor& editor, SDL_Window* windo
         if (editor.document().supports().empty() && editor.document().sprites.empty() && !editor.regionSet().size())
             message = "No walls yet. Draw walls in 2D.";
         else if (preview.collision && preview.overlaps({preview.camera.x, preview.camera.y}))
-            message = "Camera overlaps a wall. Move away, place in 2D or disable collision.";
+            message = "Insufficient clearance. Move away, place in 2D or disable collision.";
     } else {
         preview.release(window);
         message = "Could not render the Vortex preview.";
