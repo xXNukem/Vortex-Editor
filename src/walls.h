@@ -1,6 +1,7 @@
 #pragma once
 
 #include "authoring.h"
+#include "grid.h"
 
 #include <cstdint>
 #include <deque>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -37,7 +39,6 @@ struct LevelPlanes {
     bool operator==(const LevelPlanes& other) const;
 };
 
-using SpriteId = std::uint64_t;
 struct SpriteObject {
     SpriteId id;
     std::uint16_t resource;
@@ -49,8 +50,15 @@ struct SpriteObject {
     bool operator==(const SpriteObject& other) const;
 };
 
+struct GameData;
+using GameValue = std::variant<std::int64_t, double, std::string>;
+using FieldKey = std::tuple<std::string,std::size_t,std::size_t>;
+using GameEdits = std::map<FieldKey,GameValue>;
+
 struct LevelDocument {
     static constexpr unsigned version = 7;
+    std::shared_ptr<const GameData> game;
+    GameEdits edits;
     unsigned legacyVersion = 5;
     std::map<WallId, Wall> walls;
     Materials materials;
@@ -58,7 +66,9 @@ struct LevelDocument {
     Regions regions;
     SpriteResources spriteResources;
     std::map<SpriteId, SpriteObject> sprites;
-    // v6 and v7. Legacy geometry maps stay empty in this mode.
+    // Optional editor metadata has no effect on prepared geometry.
+    std::optional<DocumentGrid> grid;
+    // v6 and later. Legacy geometry maps stay empty in this mode.
     std::shared_ptr<const authoring::Drawing> automatic;
     authoring::Ids next;
     SpriteId nextSprite = 1;
@@ -76,6 +86,8 @@ public:
     const auto& walls() const { return document_.walls; }
     void reset(LevelDocument document = {});
     void startAutomatic();
+    // Publish a validated geometry / instance draft in one history slot.
+    bool publish(const WallEditor& draft);
     bool author(const authoring::Operation& operation, authoring::Issue* issue = nullptr,
                 std::size_t maxUses = std::numeric_limits<std::size_t>::max());
     authoring::Selection selection() const { return picked_; }
@@ -88,8 +100,17 @@ public:
     std::uint64_t maskRevision() const { return maskRevision_; }
     std::uint64_t spriteRevision() const { return spriteRevision_; }
     std::uint64_t resourceRevision() const { return resourceRevision_; }
+    void setGrid(const DocumentGrid& grid, bool initializing = false) {
+        if (!grid.initial.valid() || !grid.current.valid()) return;
+        // An uncustomized file retains its original schema, even after G twice.
+        if (!savedGrid_ && grid.initial == grid.current) document_.grid.reset();
+        else document_.grid = grid;
+        if (initializing) savedGrid_ = document_.grid;
+    }
     void markSaved(unsigned writtenVersion = 0) {
         if (writtenVersion && !document_.automatic) document_.legacyVersion = writtenVersion;
+        savedGrid_ = document_.grid;
+        savedEdits_ = document_.edits;
         savedDrawing_ = document_.automatic;
         originals_.clear();
         originalRegions_.clear();
@@ -100,7 +121,7 @@ public:
     }
     bool dirty() const {
         const auto& drawing = document_.automatic;
-        return (drawing != savedDrawing_ && (!drawing || !savedDrawing_ || !(*drawing == *savedDrawing_))) ||
+        return !(savedGrid_ == document_.grid) || document_.edits != savedEdits_ || (drawing != savedDrawing_ && (!drawing || !savedDrawing_ || !(*drawing == *savedDrawing_))) ||
                !originalRegions_.empty() || !originals_.empty() || !originalMaterials_.empty() ||
                !originalSprites_.empty() || !originalResources_.empty() || !(document_.planes == savedPlanes_);
     }
@@ -139,6 +160,7 @@ public:
     void commit();
     void eraseSelected();
 
+    bool setGameField(const FieldKey&, const GameValue&);
     bool canUndo() const { return cursor_ > 0; }
     bool canRedo() const { return cursor_ < history_.size(); }
     void undo();
@@ -164,10 +186,15 @@ private:
     struct DrawingChange {
         std::shared_ptr<const authoring::Drawing> before, after;
         authoring::Selection previous, next;
+        std::vector<SpriteChange> objects{};
+        SpriteId sprite = 0;
     };
     authoring::Selection picked_;
     std::shared_ptr<const authoring::Drawing> savedDrawing_;
-    using Change = std::variant<WallChange, MaterialChange, PlaneChange, SpriteChange, ResourceChange, RegionChange, DrawingChange>;
+    GameEdits savedEdits_;
+    std::optional<DocumentGrid> savedGrid_;
+    struct FieldChange { FieldKey key; std::optional<GameValue> before, after; };
+    using Change = std::variant<FieldChange, WallChange, MaterialChange, PlaneChange, SpriteChange, ResourceChange, RegionChange, DrawingChange>;
     bool record(Change change);
     bool apply(const Change& change, bool forward);
 

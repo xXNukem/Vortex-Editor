@@ -18,6 +18,7 @@ struct TextureImage {
     // Fractional alpha needs separate straight RGB for walls and the original
     // black composite for planes. Binary images share the same RGB storage.
     vortex::Texture straight;
+    bool transparent = false;
     const vortex::Texture& wallTexture() const { return straight.pixels.empty() ? texture : straight; }
     std::size_t size() const {
         return bytes.size() + (texture.pixels.size() + straight.pixels.size()) * sizeof(vortex::Rgb) + indices.size();
@@ -44,9 +45,9 @@ struct SpriteResource {
 };
 
 using SpriteResources = std::map<std::uint16_t, SpriteResource>;
-constexpr std::size_t maxSpriteResources = 512;
+constexpr std::size_t maxSpriteResources = 8192;
 using Materials = std::map<std::uint16_t, Material>;
-constexpr std::size_t maxMaterials = 512;
+constexpr std::size_t maxMaterials = 8192;
 constexpr std::size_t maxImageBytes = 128 * 1024 * 1024;
 
 vortex::Rgb materialColor(std::uint16_t id);

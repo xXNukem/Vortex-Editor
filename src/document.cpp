@@ -1,4 +1,6 @@
 #include "document.h"
+#include "game_document.h"
+#include "grid_document.h"
 
 #include <nlohmann/json.hpp>
 
@@ -71,7 +73,7 @@ Json encodePlane(const PlaneSurface& plane) {
 }
 
 void readMaterials(const Json& items, Materials& materials) {
-    require(items.is_array() && items.size() <= maxMaterials, "Expected up to 512 materials.");
+    require(items.is_array() && items.size() <= maxMaterials, "Material catalog limit exceeded.");
     for (const auto& item : items) {
         require(item.size() == 4 && item.contains("id") && item.contains("name") &&
                 item.contains("texture") && item.contains("fallback"), "Invalid material fields.");
@@ -84,7 +86,7 @@ void readMaterials(const Json& items, Materials& materials) {
 
 void readSprites(const Json& root, LevelDocument& document) {
     const auto& resources = root["spriteResources"];
-    require(resources.is_array() && resources.size() <= maxSpriteResources, "Expected up to 512 sprite resources.");
+    require(resources.is_array() && resources.size() <= maxSpriteResources, "Sprite catalog limit exceeded.");
     for (const auto& item : resources) {
         require(item.size() == 3 && item.contains("id") && item.contains("name") && item.contains("texture"),
                 "Invalid sprite resource fields.");
@@ -131,7 +133,7 @@ void loadImages(Catalog& items, const fs::path& directory, bool sprite, std::siz
 
 void readDrawing(const Json& root, LevelDocument& level) {
     using namespace authoring;
-    const bool elevated = root.at("version") == 7;
+    const bool elevated = root.at("version") >= 7;
     const auto& next = root.at("next");
     require(next.size() == 5 && root.at("vertices").is_array() && root.at("edges").is_array() &&
             root.at("faces").is_array(), "Missing or unexpected drawing fields.");
@@ -149,18 +151,23 @@ void readDrawing(const Json& root, LevelDocument& level) {
                 "Invalid or duplicate vertex.");
     }
     for (const auto& e : root.at("edges")) {
-        require(e.size() == (elevated ? 5 : 4), "Invalid edge.");
+        require(e.size() == (root.at("version") == 8 ? 6 : elevated ? 5 : 4), "Invalid edge.");
         const auto id = objectId(e.at("id"));
         net.edges.push_back({id, objectId(e.at("a")), objectId(e.at("b"))});
+        if (root.at("version") == 8 && !e.at("origin").is_null()) net.edges.back().origin = objectId(e.at("origin"));
         if (elevated) {
             const auto& trims = e.at("overrides");
-            require(trims.is_object() && trims.size() == 3, "Invalid wall overrides.");
+            require(trims.is_object() && trims.size() == (root.at("version") == 8 ? 5 : 3), "Invalid wall overrides.");
             const auto read = [&](const char* key, Finish kind) {
                 if (!trims.at(key).is_null()) vertical.overrides.emplace(Trim{id,kind},catalogId(trims.at(key)));
             };
             read("lower",Finish::Lower);
             read("upper",Finish::Upper);
             read("solid",Finish::Solid);
+            if (root.at("version") == 8) {
+                read("bandLeft",Finish::BandLeft);
+                read("bandRight",Finish::BandRight);
+            }
         }
         const auto& wall = e.at("wall");
         if (wall.is_null()) continue;
@@ -220,8 +227,13 @@ void encodeDrawing(Json& root, const LevelDocument& level) {
         };
         Json overrides{{"lower",value(authoring::Finish::Lower)},{"upper",value(authoring::Finish::Upper)},
                        {"solid",value(authoring::Finish::Solid)}};
+        if (level.game) {
+            overrides["bandLeft"] = value(authoring::Finish::BandLeft);
+            overrides["bandRight"] = value(authoring::Finish::BandRight);
+        }
         edges.push_back({{"overrides",std::move(overrides)},{"id", to_string(edge.id)}, {"a", to_string(edge.a)},
                          {"b", to_string(edge.b)}, {"wall", std::move(wall)}});
+        if (level.game) edges.back()["origin"] = edge.origin ? Json(to_string(edge.origin)) : Json(nullptr);
     }
     for (const auto& [id,card] : drawing.faces) {
         require(card.space.valid(),"Invalid region heights.");
@@ -239,26 +251,43 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
     std::vector<std::set<std::string>> keys;
     using Event = Json::parse_event_t;
     auto check = [&](int depth, Event event, Json& value) {
-        require(depth <= 5, "Unexpected nesting in level file.");
+        require(depth <= 12, "Unexpected nesting in level file.");
         if (event == Event::object_start) keys.emplace_back();
         if (event == Event::key)
             require(keys.back().insert(value.get<std::string>()).second, "Duplicate JSON field.");
         if (event == Event::object_end) keys.pop_back();
         return true;
     };
-    const auto root = Json::parse(bytes, check);
+    auto root = Json::parse(bytes, check);
     require(root.contains("format") && root["format"] == format, "Expected a Vortex Editor Level file.");
+    LevelDocument document;
+    Json doors;
+    const bool mechanisms = root.contains("version") && root.at("version").is_number_unsigned() &&
+                            root.at("version") == 10;
+    if (mechanisms) {
+        doors = std::move(root.at("doors"));
+        root.erase("doors");
+        root["version"] = root.at("baseVersion");
+        root.erase("baseVersion");
+    }
+    if (root.contains("version") && root.at("version").is_number_unsigned() && root.at("version") == 9) {
+        const auto& metadata = root.at("editor");
+        require(metadata.is_object() && metadata.size() == 3,"Invalid editor metadata.");
+        document.grid = DocumentGrid{decodeGrid(metadata.at("initialGrid")),decodeGrid(metadata.at("grid"))};
+        root["version"] = metadata.at("contentVersion");
+        root.erase("editor");
+    }
     require(root.contains("version") && root["version"].is_number_unsigned() &&
-            root["version"] >= 1 && root["version"] <= LevelDocument::version,
-            "Missing or unsupported level version. This editor supports versions 1 to 7.");
+            root["version"] >= 1 && root["version"] <= 8,
+            "Missing or unsupported level version. This editor supports versions 1 to 10.");
     const auto version = root["version"].get<unsigned>();
-    const auto fieldCount = version < 4 ? version + 2 : version == 4 ? 7u : version == 5 ? 9u : 10u;
+    const auto fieldCount = version < 4 ? version + 2 : version == 4 ? 7u : version == 5 ? 9u : version == 8 ? 11u : 10u;
     require(root.size() == fieldCount && (version >= 6 || (root.contains("walls") && root["walls"].is_array())) &&
             (version < 2 || root.contains("materials")) && (version < 3 || root.contains("planes")) &&
             (version < 4 || (root.contains("spriteResources") && root.contains("sprites"))) &&
             (version != 5 || (root.contains("surfaceMode") && root.contains("regions"))),
             "Missing or unexpected level fields.");
-    LevelDocument document;
+    require(!mechanisms || version >= 7,"Doors require automatic geometry.");
     if (version < 6) document.legacyVersion = version;
     if (version < 6) for (const auto& item : root["walls"]) {
         require(item.size() == 4 && item.contains("id") && item.contains("material") &&
@@ -278,6 +307,9 @@ LevelDocument decode(const std::string& bytes, const fs::path& directory) {
     if (version >= 4) readSprites(root, document);
     if (version >= 6) {
         readDrawing(root, document);
+        if (version == 8) readGame(root.at("game"),document);
+        if (mechanisms) readDoors(doors,document);
+        else require(!needsDoorFormat(document),"Typed mechanisms require version 10.");
     } else if (version < 5) {
         // Older files only had infinite planes, including files without a planes block.
         document.planes.mode = SurfaceMode::Global;
@@ -341,7 +373,7 @@ std::string encode(const LevelDocument& document) {
     }
     const auto& planes = document.planes;
     require(planes.valid(document.materials), "Cannot save invalid level planes.");
-    const auto version = saveVersion(document);
+    const auto version = contentVersion(document);
     Json root{{"format", format}, {"version", version}};
     if (document.automatic) encodeDrawing(root, document);
     else root["walls"] = std::move(walls);
@@ -358,6 +390,20 @@ std::string encode(const LevelDocument& document) {
         root["sprites"] = std::move(sprites);
     }
 
+    if (document.grid) {
+        root["version"] = 9;
+        root["editor"] = {{"contentVersion",version},{"initialGrid",encodeGrid(document.grid->initial)},
+                          {"grid",encodeGrid(document.grid->current)}};
+    }
+    if (needsDoorFormat(document)) {
+        root["baseVersion"] = root.at("version");
+        root["version"] = 10;
+        root["doors"] = encodeDoors(document);
+    }
+    if (document.game) {
+        root["game"] = encodeGame(document);
+        return root.dump() + "\n";
+    }
     return root.dump(2) + "\n";
 }
 } // namespace
@@ -417,6 +463,7 @@ bool sameFile(const fs::path& path, const std::string& bytes) {
 } // namespace
 
 static void writeLevel(const fs::path& path, const LevelDocument& document, bool exclusive = false) {
+    if (document.game) require(path.extension() == ".velevel","Save game copies with a .velevel extension.");
     require(!fs::is_symlink(path), "Cannot replace a symbolic link.");
     const auto bytes = encode(document);
     const auto temp = path.parent_path() / (".ve-" + std::to_string(std::random_device{}()) + ".tmp");
@@ -474,6 +521,12 @@ void writeMigrationCopy(const fs::path& path, const LevelDocument& migrated) {
 }
 
 unsigned saveVersion(const LevelDocument& level) {
+    if (needsDoorFormat(level)) return 10;
+    return level.grid ? 9 : contentVersion(level);
+}
+
+unsigned contentVersion(const LevelDocument& level) {
+    if (level.game) return 8;
     if (level.automatic) return LevelDocument::version;
     const auto version = level.legacyVersion;
     require(version >= 1 && version <= 5, "Invalid historical version.");

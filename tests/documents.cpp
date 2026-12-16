@@ -2,6 +2,7 @@
 #include "document_ui.h"
 #include "viewport.h"
 
+#include <nlohmann/json.hpp>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -27,6 +28,39 @@ void rejects(Operation operation) {
     try { operation(); }
     catch (const std::exception& e) { CHECK(*e.what()); return; }
     throw std::runtime_error("Expected failure");
+}
+
+void checkDoorFormat(const fs::path& dir) {
+    const auto path = dir/"door.velevel";
+    WallEditor editor;
+    editor.startAutomatic();
+    authoring::Door door;
+    door.spec.drive.condition = "Access";
+    door.spec.drive.group = 9007199254740993ULL;
+    door.spec.drive.maximum = .875;
+    door.spec.motion = vortex::world::Motion::sequence;
+    door.frames = {1,2,3};
+    CHECK(editor.author(authoring::Add{{-3.5,2},{40.25,-2},0,0,0,door}));
+    const auto before = editor.document().automatic;
+    writeDocument(path,editor.document());
+    CHECK(*readDocument(path).automatic == *before);
+    const auto root = nlohmann::json::parse(std::ifstream(path));
+    CHECK(root.at("version") == 10 && root.at("baseVersion") == 7);
+    auto invalid = [&](auto damage) {
+        auto copy = root;
+        damage(copy["doors"][0][1]);
+        std::ofstream(path) << copy;
+        rejects([&] { openDocument(path,editor); });
+        CHECK(editor.document().automatic == before && editor.dirty());
+    };
+    invalid([](auto& d) { d[0][2] = 128; }); // inverted height
+    invalid([](auto& d) { d[0][5] = 99; }); // unknown motion
+    invalid([](auto& d) { d[0][12][0] = 0; }); // stalled clock
+    invalid([](auto& d) { d[1] = 9999; }); // missing endpoint
+    invalid([](auto& d) { d[3].push_back(d[3][0]); }); // repeated binding
+    invalid([](auto& d) { d[4][1] = -1; }); // bad material
+    invalid([](auto& d) { d[11][0] = 7; }); // bad cue
+    invalid([](auto& d) { d[14] = 0; }); // absent provider
 }
 
 void checkFormat(const fs::path& dir) {
@@ -296,6 +330,7 @@ int main() {
     try {
         TempDirectory directory;
         checkFormat(directory.path);
+        checkDoorFormat(directory.path);
         checkPlaneFormat(directory.path);
         checkMigration(directory.path);
         checkHistory();

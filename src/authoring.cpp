@@ -1,5 +1,6 @@
 #include "authoring.h"
 #include "document.h"
+#include "doors.h"
 
 #include <set>
 
@@ -15,6 +16,14 @@ namespace authoring {
 namespace {
 using Index = std::size_t;
 using Chain = std::vector<vortex::PlanarFragment>;
+
+constexpr Finish finishes[]{Finish::Lower,Finish::Upper,Finish::Solid,Finish::BandLeft,Finish::BandRight};
+
+Finish oriented(Finish kind, bool reversed) {
+    if (reversed && kind == Finish::BandLeft) return Finish::BandRight;
+    if (reversed && kind == Finish::BandRight) return Finish::BandLeft;
+    return kind;
+}
 
 bool same(Point2D a, Point2D b) { return a.x == b.x && a.y == b.y; }
 
@@ -33,6 +42,7 @@ bool contains(const Drawing& drawing, Selection pick) {
     const auto& net = *drawing.network;
     switch (pick.kind) {
     case Kind::None: return !pick.id;
+    case Kind::Door: return drawing.doors.count(pick.id);
     case Kind::Vertex: return net.vertices.count(pick.id);
     case Kind::Face: return drawing.faces.count(pick.id);
     case Kind::Edge:
@@ -43,6 +53,8 @@ bool contains(const Drawing& drawing, Selection pick) {
         return false;
     }
     return false;
+}
+
 }
 
 // Canonical edges are sorted by their starting XY. A straight continuous
@@ -66,6 +78,7 @@ void buildSupports(const Network& net, Vertical& vertical) {
     }
 }
 
+namespace {
 Anchor anchor(const Network& net, vortex::PlanarFragment use) {
     const auto& edge = net.edges.at(use.edge);
     return {edge.id, use.reversed ? edge.b : edge.a};
@@ -139,16 +152,16 @@ struct Build {
         const auto& panels = old.vertical->panels;
         auto a = panels.find(joined.id), b = panels.find(other.id);
         if ((a == panels.end()) != (b == panels.end())) throw Issue{Error::Ambiguous};
+        const bool reversed = (joined.a == request.vertex) == (other.a == request.vertex);
         if (a != panels.end()) {
             if (a->second.active != b->second.active) throw Issue{Error::Ambiguous};
-            const bool reversed = (joined.a == request.vertex) == (other.a == request.vertex);
             if (!request.keep && (a->second.material != (reversed ? b->second.back() : b->second.material) ||
                 a->second.back() != (reversed ? b->second.material : b->second.back())))
                 throw Issue{Error::JoinFinish,0,joined.id,other.id};
         }
-        for (auto finish : {Finish::Lower,Finish::Upper,Finish::Solid}) {
+        for (auto finish : finishes) {
             const auto& overrides = old.vertical->overrides;
-            auto l = overrides.find({joined.id,finish}), r = overrides.find({other.id,finish});
+            auto l = overrides.find({joined.id,finish}), r = overrides.find({other.id,oriented(finish,reversed)});
             if (!request.keep && ((l == overrides.end()) != (r == overrides.end()) ||
                 (l != overrides.end() && l->second != r->second)))
                 throw Issue{Error::JoinFinish,0,joined.id,other.id};
@@ -164,13 +177,25 @@ struct Build {
         const auto* remove = std::get_if<Remove>(&operation);
         const auto* move = std::get_if<Move>(&operation);
         if (move && !prior.vertices.count(move->vertex)) throw Issue{Error::Reference};
+        const auto* reshape = std::get_if<Reshape>(&operation);
+        const auto* group = std::get_if<Translate>(&operation);
+        if (group)
+            for (auto id : group->vertices) if (!prior.vertices.count(id)) throw Issue{Error::Reference};
         const auto skip = remove ? findEdge(prior, remove->edge) : prior.edges.size();
         std::vector<Point2D> points;
         std::vector<vortex::IndexedSegment> segments;
         std::map<VertexId, Index> input;
         const auto endpoint = [&](VertexId id) {
             const auto entry = input.emplace(id, points.size());
-            if (entry.second) points.push_back(move && move->vertex == id ? move->point : prior.vertices.at(id));
+            if (entry.second) {
+                auto p = move && move->vertex == id ? move->point : prior.vertices.at(id);
+                if (reshape && reshape->points.count(id)) p = reshape->points.at(id);
+                if (group && group->vertices.count(id)) {
+                    p.x += group->shift.x;
+                    p.y += group->shift.y;
+                }
+                points.push_back(p);
+            }
             return entry.first->second;
         };
         for (Index i = 0; i < prior.edges.size(); ++i) {
@@ -221,6 +246,8 @@ struct Build {
             segments.push_back({end(add->a, add->contactA, 0), end(add->b, add->contactB, add->contactA ? 1 : 0)});
         }
         build();
+        if ((group || reshape) && (graph.vertices.size() != prior.vertices.size() || graph.edges.size() != prior.edges.size()))
+            throw Issue{Error::Ambiguous};
         if (std::holds_alternative<Split>(operation) && graph.vertices.size() != prior.vertices.size()+1)
             throw Issue{Error::Geometry};
         if (joined.id && (graph.vertices.size()+1 != prior.vertices.size() ||
@@ -273,11 +300,11 @@ struct Build {
                 if (edge.id || vertices[piece.reversed ? e.b : e.a] != start)
                     throw Issue{Error::Ambiguous, source.id};
                 start = vertices[piece.reversed ? e.a : e.b];
-                edge = {j ? take(ids.edge) : source.id, vertices[e.a], vertices[e.b]};
-                for (auto finish : {Finish::Lower,Finish::Upper,Finish::Solid}) {
+                edge = {j ? take(ids.edge) : source.id, vertices[e.a], vertices[e.b], source.origin};
+                for (auto finish : finishes) {
                     const auto item = old.vertical->overrides.find({source.id,finish});
                     if (item != old.vertical->overrides.end())
-                        vertical.overrides.emplace(Trim{edge.id,finish},item->second);
+                        vertical.overrides.emplace(Trim{edge.id,oriented(finish,piece.reversed)},item->second);
                 }
                 const auto it = old.vertical->panels.find(source.id);
                 if (it != old.vertical->panels.end()) {
@@ -483,12 +510,45 @@ struct Build {
         }
     }
 
+    EdgeId remapDoors(Drawing& drawing,const Add* add) const {
+        if (!drawing.doors.empty()) {
+            std::map<EdgeId,Index> byId;
+            for (Index i = 0; i < prior.edges.size(); ++i) byId.emplace(prior.edges[i].id,i);
+            for (auto& [id,door] : drawing.doors) {
+                std::vector<EdgeId> pieces;
+                for (auto key : door.edges) {
+                    const auto& chain = chains.at(byId.at(key));
+                    if (chain.empty()) throw Issue{Error::Reference,key};
+                    for (auto piece : chain) pieces.push_back(net.edges.at(piece.edge).id);
+                }
+                door.edges = std::move(pieces);
+                door.spec.frame = {net.vertices.at(door.a),net.vertices.at(door.b)};
+            }
+        }
+        if (!add || !add->door) return 0;
+        auto door = *add->door;
+        door.edges.clear();
+        for (auto fragment : graph.fragments.back()) {
+            const auto e = net.edges.at(fragment.edge);
+            if (std::any_of(prior.edges.begin(),prior.edges.end(),[&](Edge previous){ return previous.id == e.id; }) || !vertical.panels.count(e.id)) throw Issue{Error::Coincidence,e.id};
+            if (door.edges.empty()) door.a = fragment.reversed ? e.b : e.a;
+            door.b = fragment.reversed ? e.a : e.b;
+            door.edges.push_back(e.id);
+            vertical.panels.at(e.id).active = false;
+        }
+        if (door.edges.empty()) throw Issue{Error::Geometry};
+        door.spec.frame = {net.vertices.at(door.a),net.vertices.at(door.b)};
+        const auto id = door.edges.front();
+        drawing.doors.emplace(id,std::move(door));
+        return id;
+    }
+
     void prepare(const Operation& operation, Index maxUses) {
         Issue issue{Error::Topology};
         if (!vortex::extractPlanarFaces(graph, net.topology, &issue.topology)) throw issue;
         net.faceIds.resize(net.topology.faces.size());
         if (const auto* remove = std::get_if<Remove>(&operation)) coarsen(*remove);
-        else if (joined.id || std::holds_alternative<Move>(operation)) deform();
+        else if (joined.id || std::holds_alternative<Reshape>(operation) || std::holds_alternative<Move>(operation) || std::holds_alternative<Translate>(operation)) deform();
         else refine();
 
         prepareRegions(net, graph, cards, maxUses);
@@ -499,6 +559,7 @@ struct Build {
 bool Drawing::operator==(const Drawing& other) const {
     // Core order is canonical for a given geometry. Prepared data and
     // alternative anchors on the same face do not participate in Dirty.
+    if (doors != other.doors) return false;
     if (network != other.network) {
         const auto& a = *network;
         const auto& b = *other.network;
@@ -506,7 +567,7 @@ bool Drawing::operator==(const Drawing& other) const {
             !std::equal(a.vertices.begin(), a.vertices.end(), b.vertices.begin(), b.vertices.end(),
                 [](const auto& x, const auto& y) { return x.first == y.first && same(x.second, y.second); }) ||
             !std::equal(a.edges.begin(), a.edges.end(), b.edges.begin(), b.edges.end(),
-                [](Edge x, Edge y) { return std::tie(x.id,x.a,x.b) == std::tie(y.id,y.a,y.b); })) return false;
+                [](Edge x, Edge y) { return std::tie(x.id,x.a,x.b,x.origin) == std::tie(y.id,y.a,y.b,y.origin); })) return false;
     }
     const auto& a = vertical->panels;
     const auto& b = other.vertical->panels;
@@ -545,9 +606,49 @@ bool WallEditor::author(const authoring::Operation& operation, authoring::Issue*
     const auto& current = document_.automatic;
     try {
         if (!current) throw Issue{Error::Inactive};
+        const auto* translation = std::get_if<Translate>(&operation);
+        std::vector<SpriteChange> objects;
+        if (translation) {
+            for (auto id : translation->sprites) {
+                const auto& original = document_.sprites.at(id);
+                auto moved = original;
+                moved.position.x += translation->shift.x;
+                moved.position.y += translation->shift.y;
+                if (!moved.valid(document_.spriteResources)) throw Issue{Error::Geometry};
+                if (!(original == moved)) objects.push_back({original,moved});
+            }
+            if (translation->vertices.empty())
+                return objects.empty() || record(DrawingChange{current,current,picked_,picked_,std::move(objects),spriteSelection_});
+        }
         auto counters = document_.next;
         auto next = std::make_shared<Drawing>(Drawing{current->network, current->vertical, {}});
-        if (const auto* paint = std::get_if<Paint>(&operation)) {
+        next->doors = current->doors;
+        EdgeId newDoor = 0;
+        if (const auto* edit = std::get_if<EditDoor>(&operation)) {
+            next->faces = current->faces;
+            const auto old = current->doors.find(edit->id);
+            if (edit->value) {
+                const auto& door = *edit->value;
+                if (door.edges.empty() || (old == current->doors.end() && door.edges.front() != edit->id)) throw Issue{Error::Reference};
+                if (old == current->doors.end()) {
+                    auto vertical = std::make_shared<Vertical>(*current->vertical);
+                    setDoorPanels(*next,*vertical,door,false);
+                    buildSupports(*current->network,*vertical);
+                    next->vertical = std::move(vertical);
+                }
+                next->doors[edit->id] = door;
+                newDoor = edit->id;
+            } else {
+                if (old == current->doors.end()) throw Issue{Error::Reference};
+                if (edit->wall) {
+                    auto vertical = std::make_shared<Vertical>(*current->vertical);
+                    setDoorPanels(*next,*vertical,old->second,true);
+                    buildSupports(*current->network,*vertical);
+                    next->vertical = std::move(vertical);
+                }
+                next->doors.erase(edit->id);
+            }
+        } else if (const auto* paint = std::get_if<Paint>(&operation)) {
             if (!paint->floor.valid(document_.materials) || !paint->ceiling.valid(document_.materials))
                 throw Issue{Error::Material};
             next->faces = current->faces;
@@ -567,6 +668,12 @@ bool WallEditor::author(const authoring::Operation& operation, authoring::Issue*
             vertical->panels = current->vertical->panels;
             vertical->overrides = current->vertical->overrides;
             paintPanels(*current,*vertical,operation);
+            buildSupports(*current->network,*vertical);
+            next->vertical = std::move(vertical);
+            next->faces = current->faces;
+        } else if (const auto* group = std::get_if<SetPanels>(&operation)) {
+            auto vertical = std::make_shared<Vertical>(*current->vertical);
+            for (auto id : group->edges) vertical->panels.at(id).active = group->active;
             buildSupports(*current->network,*vertical);
             next->vertical = std::move(vertical);
             next->faces = current->faces;
@@ -598,15 +705,19 @@ bool WallEditor::author(const authoring::Operation& operation, authoring::Issue*
             candidate.normalize(operation);
             candidate.fragments(operation);
             candidate.prepare(operation, maxUses);
+            newDoor = candidate.remapDoors(*next,std::get_if<Add>(&operation));
             buildSupports(*network, *vertical);
             next->network = std::move(network);
             next->vertical = std::move(vertical);
         }
-        if (*next == *current) return true;
+        validateDoors(*next);
+        if (objects.empty() && *next == *current) return true;
         auto pickAfter = contains(*next, picked_) ? picked_ : Selection{};
+        if (newDoor) pickAfter = {Kind::Door,newDoor};
         if (std::holds_alternative<Split>(operation))
             pickAfter = {Kind::Vertex,document_.next.vertex};
-        if (!record(DrawingChange{current, next, picked_, pickAfter})) return false;
+        if (!record(DrawingChange{current,next,picked_,pickAfter,std::move(objects),
+                                  translation ? spriteSelection_ : 0})) return false;
         document_.next = counters;
         return true;
     } catch (const Issue& error) {
@@ -621,7 +732,7 @@ bool WallEditor::author(const authoring::Operation& operation, authoring::Issue*
     return false;
 }
 
-static void finishDrawing(LevelDocument& level, authoring::Network&& net, authoring::Vertical&& vertical,
+void finishDrawing(LevelDocument& level, authoring::Network&& net, authoring::Vertical&& vertical,
                           std::map<RegionId, authoring::Face>&& faces, const vortex::PlanarSubdivision& graph) {
     using namespace authoring;
     try {

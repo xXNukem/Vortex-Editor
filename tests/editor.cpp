@@ -211,8 +211,10 @@ static void checkCamera() {
     CHECK(view.zoom() == 1.0 / 64);
     checkPoint(view.screenToWorld(cursor), anchor);
     for (int i = 0; i < 84; ++i) {
-        const double spacing = view.gridStep() * view.zoom();
-        CHECK(spacing >= 20 && spacing < 40);
+        GridSettings grid;
+        grid.width = grid.height = .03125;
+        const double spacing = grid.visualStep(view.zoom()).x * view.zoom();
+        CHECK(spacing >= 12 && spacing < 24);
         view.zoomAt(cursor, 1);
     }
 }
@@ -221,11 +223,11 @@ static void checkHistory() {
     WallTools tools;
     Viewport2D map;
     for (int step : {1,2,4,8,16,32,64,128}) {
-        tools.interval = map.snapStep = step;
+        tools.grid.width = tools.grid.height = tools.grid.interval = step;
         checkPoint(tools.snapped({-.5*step,.5*step}),{-double(step),double(step)});
         for (double zoom : {-36.,84.}) {
             map.zoomAt({},zoom);
-            CHECK(std::fmod(map.gridStep(), step) == 0);
+            CHECK(std::fmod(tools.grid.visualStep(map.zoom()).x, step) == 0);
         }
     }
     tools.bypass = true;
@@ -299,6 +301,110 @@ static void checkEditing(Workspace& workspace, const std::function<void()>& fram
         button(true);
         button(false);
     };
+
+    // The Door tool follows the same input and quantization path as Wall.
+    editor.startAutomatic();
+    frame();
+    key(ImGuiKey_D);
+    CHECK(tools.tool == WallTools::Tool::Door);
+    click(-64,-32);
+    key(ImGuiKey_Escape);
+    CHECK(!tools.first && editor.document().automatic->doors.empty());
+    click(-64,-32);
+    click(64,32);
+    CHECK(editor.document().automatic->doors.size() == 1 && !tools.first);
+    const auto drawn = editor.document().automatic;
+    key(ImGuiKey_V);
+    move(0,0);
+    button(true);
+    move(32,32);
+    key(ImGuiKey_Escape);
+    button(false);
+    CHECK(editor.document().automatic == drawn);
+    move(0,0);
+    button(true);
+    move(32,32);
+    button(false);
+    CHECK(editor.selection().kind == authoring::Kind::Door);
+    const auto& spec = editor.document().automatic->doors.begin()->second.spec;
+    checkPoint(spec.frame.a,{-32,0});
+    checkPoint(spec.frame.b,{96,64});
+    history(false);
+    CHECK(editor.document().automatic == drawn);
+    key(ImGuiKey_Delete);
+    CHECK(editor.document().automatic->doors.empty());
+    history(false);
+    CHECK(editor.document().automatic == drawn);
+
+    // Use real ImGui input with the cursor offset from the acquired handle.
+    vortex::world::Level level;
+    level.presentation.wallHeight = 64;
+    level.boundaries.push_back({{{-64.125,-32.25},{64.875,-32.25}}});
+    level.entities.push_back({"Marker",{.5,50.75}});
+    const auto camera = view;
+    editor.reset(importGameLevel("local",0,level));
+    frame();
+    view = camera;
+    frame();
+    auto preset = tools.grid;
+    CHECK(preset.relative);
+    preset.interval = 8;
+    tools.changeGrid(preset);
+    editor.markSaved();
+    const auto prior = editor.document().automatic;
+    const auto& net = *prior->network;
+    const auto vertex = net.vertices.begin()->first;
+    const auto a = net.vertices.at(vertex);
+    const auto point = [&] { return editor.document().automatic->network->vertices.at(vertex); };
+    const auto objects = editor.document().sprites;
+    click(a.x+2,a.y+2);
+    CHECK(!editor.dirty() && !editor.canUndo() && editor.document().automatic == prior);
+    button(true);
+    CHECK(tools.drag == WallTools::Part::Shared);
+    move(a.x+3,a.y+2);
+    checkPoint(tools.moving,a);
+    move(a.x+18,a.y+2);
+    checkPoint(tools.moving,{a.x+16,a.y});
+    key(ImGuiKey_Escape);
+    button(false);
+    CHECK(!editor.dirty() && !editor.canUndo() && editor.document().automatic == prior);
+    move(a.x+2,a.y+2);
+    button(true);
+    io.AddKeyEvent(ImGuiKey_X,true);
+    frame();
+    move(a.x+15,a.y+2);
+    CHECK(tools.bypass && tools.feedback.kind == Capture::Free);
+    const auto freePoint = tools.moving;
+    button(false);
+    CHECK(point().x == freePoint.x && point().y == a.y && editor.dirty());
+    io.AddKeyEvent(ImGuiKey_X,false);
+    frame();
+    history(false);
+    CHECK(editor.document().automatic == prior && !editor.dirty());
+    click(a.x+2,a.y+2);
+    const auto control = io.ConfigMacOSXBehaviors ? ImGuiMod_Super : ImGuiMod_Ctrl;
+    io.AddKeyEvent(control,true);
+    frame();
+    click(.5,50.75);
+    io.AddKeyEvent(control,false);
+    frame();
+    CHECK(tools.group.vertices.size() == 1 && tools.group.sprites.size() == 1);
+    move(2,51);
+    button(true);
+    CHECK(tools.drag == WallTools::Part::Group);
+    move(19,59);
+    checkPoint(tools.group.shift,{16,8});
+    button(false);
+    checkPoint(point(),{a.x+16,a.y+8});
+    checkPoint(editor.document().sprites.begin()->second.position,{16.5,58.75});
+    history(false);
+    CHECK(editor.document().automatic == prior && editor.document().sprites == objects && !editor.canUndo());
+    history(true);
+    checkPoint(point(),{a.x+16,a.y+8});
+    history(false);
+    editor.reset();
+    frame();
+    frame();
 
     key(ImGuiKey_W);
     CHECK(tools.tool == WallTools::Tool::Wall);
@@ -402,9 +508,9 @@ static void checkEditing(Workspace& workspace, const std::function<void()>& fram
     CHECK(!editor.selected() && !editor.canRedo());
 
     key(ImGuiKey_G);
-    CHECK(!tools.snap);
+    CHECK(!tools.grid.snap);
     checkPoint(tools.snapped({-5.5, 6.25}), {-5.5, 6.25});
-    tools.interval = 8;
+    tools.grid.interval = 8;
     key(ImGuiKey_G);
     checkPoint(tools.snapped({-12, 12}), {-16, 16});
     workspace.zoomPercent = 150;

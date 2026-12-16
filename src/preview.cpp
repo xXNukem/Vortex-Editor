@@ -1,5 +1,6 @@
 #include "preview.h"
 #include "walls.h"
+#include "game.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -31,14 +32,31 @@ struct FrameMaterials {
     const TextureImage* floor = nullptr;
     const TextureImage* ceiling = nullptr;
     bool shared = false;
+    const vortex::world::Level* source = nullptr;
+    vortex::planes::Backdrop background{};
 
     vortex::planes::Surface surface(const PlaneSurface& plane) const {
-        if (!plane.material) return {nullptr, plane.color};
+        if (!plane.material) return {nullptr, plane.color, nullptr, background.full};
         const auto& entry = materials.at(*plane.material);
+        if (source && entry.masked())
+            return {&entry.image->texture,entry.fallback,&entry.image->indices,entry.image->transparent};
         return {entry.image ? &entry.image->texture : nullptr, entry.fallback};
     }
 
-    FrameMaterials(const LevelDocument& level, fp::SceneStyle& style, bool lendPixels) : materials(level.materials) {
+    FrameMaterials(const LevelDocument& level, fp::SceneStyle& style, bool lendPixels, double angle) : materials(level.materials) {
+        source = level.game ? &level.game->source : nullptr;
+        if (level.game) {
+            const auto& view = level.game->source.presentation;
+            const auto it = materials.find(static_cast<std::uint16_t>(view.panorama+1));
+            if (view.panorama != vortex::world::none && it != materials.end() && it->second.image) {
+                const auto* texture = &it->second.image->texture;
+                const auto u = view.phase-angle/(2*vortex::math::pi);
+                const auto first = int((u-std::floor(u))*view.period);
+                background = {texture,first,view.columns ? view.columns : texture->width,
+                              view.rows ? view.rows : texture->height,view.fullBackground};
+                if (!background.valid()) background = {texture,0,texture->width,texture->height,view.fullBackground};
+            }
+        }
         style.planeRepeat = level.planes.repeat;
         style.wallContext = this;
         style.wallMaterial = wall;
@@ -82,12 +100,16 @@ struct FrameMaterials {
             else if (image == frame.ceiling) catalog.overrideTexture = &frame.bank.ceiling;
             else catalog.overrideTexture = &image->texture;
         }
-        return catalog.sample(hit);
+        auto sample = hit;
+        if (frame.source && hit.type && hit.type <= frame.source->materials.size())
+            sample.textureSpan *= frame.source->materials[hit.type-1].widthFraction;
+        return catalog.sample(sample);
     }
 };
 
-void prepare(vortex::PreparedRayScene& scene, std::vector<vortex::PreparedRaySurface>& masked,
-             const LevelDocument& level, vortex::Point origin) {
+bool prepare(vortex::PreparedRayScene& scene, std::vector<vortex::PreparedRaySurface>& masked,
+             const LevelDocument& level, vortex::Point origin, std::vector<WallId>& opaque) {
+    bool changed = false;
     masked.clear();
     scene.walls.clear();
     scene.walls.reserve(level.supports().size());
@@ -101,8 +123,16 @@ void prepare(vortex::PreparedRayScene& scene, std::vector<vortex::PreparedRaySur
         if (!surface.facesCamera && material != level.materials.end())
             surface = vortex::prepareRaySurface(b, a, origin, wall.material, 1.0);
         if (material != level.materials.end() && material->second.masked()) masked.push_back(surface);
-        else scene.walls.push_back(surface);
+        else {
+            const auto i = scene.walls.size();
+            if (i == opaque.size()) { opaque.push_back(wall.id); changed = true; }
+            else if (opaque[i] != wall.id) { opaque[i] = wall.id; changed = true; }
+            scene.walls.push_back(surface);
+        }
     }
+    changed |= opaque.size() != scene.walls.size();
+    opaque.resize(scene.walls.size());
+    return changed;
 }
 } // namespace
 
@@ -112,21 +142,23 @@ bool Preview3D::drawScene(const WallEditor& editor, const fp::View& view) {
     auto& pairs = regionMaterials_;
     const auto& level = editor.document();
     fp::SceneStyle style;
-    FrameMaterials frame(level, style, !usingGpu);
-    const fp::MaskedWallLayer cutouts{masked, [](const void* ctx, std::uint16_t id) {
+    FrameMaterials frame(level, style, !usingGpu,view.camera.angle);
+    fp::MaskedWallLayer cutouts{masked, [](const void* ctx, std::uint16_t id) {
         const auto& materials = *static_cast<const Materials*>(ctx);
         const auto it = materials.find(id);
         return it != materials.end() && it->second.image ? &it->second.image->indices : nullptr;
     }, &level.materials};
+    if (!moving_.faces.empty() || !moving_.caps.empty()) cutouts.moving = &moving_;
+    const bool hasCutouts = !masked.empty() || cutouts.moving;
     auto regionalWalls = cutouts;
     if (!elevations_.spaces.empty()) {
         regionalWalls.bands = &elevations_.bands;
         style.maskedWalls = &regionalWalls;
-    } else if (!masked.empty() && !frame.shared) style.maskedWalls = &cutouts;
+    } else if (hasCutouts && !frame.shared) style.maskedWalls = &cutouts;
     // A shared plane image needs a second pass. Request depth now and
     // defer cutouts and billboards until both planes are complete.
     const fp::SpriteLayer depthOnly{};
-    if (!layer.objects->empty() || (frame.shared && !masked.empty())) {
+    if (!layer.objects->empty() || (frame.shared && hasCutouts)) {
         style.layers = frame.shared ? &depthOnly : &layer;
         style.layerCount = 1;
     }
@@ -141,7 +173,7 @@ bool Preview3D::drawScene(const WallEditor& editor, const fp::View& view) {
         if (level.automatic) bind(level.automatic->faces);
         else bind(level.regions);
         const vortex::planes::RegionLayer regions{editor.regionSet(), pairs,
-            elevations_.spaces.empty() ? nullptr : &elevations_.spaces};
+            elevations_.spaces.empty() ? nullptr : &elevations_.spaces,frame.background};
         const bool ok =
 #ifdef VORTEX_EDITOR_GPU
             usingGpu ? gpu_->materials.renderWithRegions(gpu_->scene, view, style, regions, {1, 0}, gpu_->sources) :
@@ -166,7 +198,7 @@ bool Preview3D::drawScene(const WallEditor& editor, const fp::View& view) {
         vortex::planes::render(pixels, view.camera,
             {p.width, p.height, view.planeAndSpriteFocal, p.eyeHeight, view.wallHeight},
             frame.bank, style.planeRepeat, &buffers.wallCoverage);
-        if (!masked.empty()) {
+        if (hasCutouts) {
             style.maskedWalls = &cutouts;
             if (!workers_->composeMaskedWalls(view, style, pixels, buffers)) return false;
         }
@@ -192,7 +224,7 @@ void Preview3D::syncSprites(const WallEditor& editor) {
         for (const auto& [id, resource] : level.spriteResources) {
             const auto slot = index++;
             const auto& image = resource.image;
-            if (!image) {
+            if (!image || image->transparent) {
                 if (!bank_.images[slot].indices.empty()) bank_.editImage(slot) = {};
                 sources_[slot].reset();
                 continue;
@@ -200,8 +232,14 @@ void Preview3D::syncSprites(const WallEditor& editor) {
             slots_.emplace(id, slot);
             // The bank owns one RGB/mask pair per loaded resource, never per instance.
             if (sources_[slot].lock() != image) {
-                bank_.editImage(slot) = {image->texture, image->texture.width / 2,
-                                         image->texture.height, image->indices};
+                auto x = image->texture.width/2, y = image->texture.height;
+                if (level.game && id && id <= level.game->source.materials.size()) {
+                    if (const auto& anchor = level.game->source.materials[id-1].anchor) {
+                        x = (*anchor)[0];
+                        y = (*anchor)[1];
+                    }
+                }
+                bank_.editImage(slot) = {image->texture,x,y,image->indices};
                 sources_[slot] = image;
             }
         }
@@ -216,8 +254,10 @@ void Preview3D::syncSprites(const WallEditor& editor) {
         const auto space = spaceAt(sprite.position);
         if (space.solid) continue;
         const double z = space.floor + sprite.z;
+        const bool anchored = level.game && sprite.resource <= level.game->source.materials.size() &&
+                              level.game->source.materials[sprite.resource-1].anchor;
         objects_.push_back({sprite.position.x, sprite.position.y,
-                            sprite.flipY ? z + sprite.height : z, sprite.height,
+                            sprite.flipY && !anchored ? z + sprite.height : z, sprite.height,
                             slot->second, sprite.flipX, sprite.flipY});
     }
     spriteRevision_ = editor.spriteRevision();
@@ -260,7 +300,8 @@ bool Preview3D::updateGpu(const WallEditor& editor, const fp::View& view, SDL_Re
     }
     const auto& level = editor.document();
     if (gpu_->catalog != editor.catalogRevision() || gpu_->walls != editor.revision() ||
-        gpu_->spaces != editor.spaceRevision()) {
+        gpu_->spaces != editor.spaceRevision() || gpu_->finishes != editor.materialRevision()) {
+        gpu_->finishes = editor.materialRevision();
         gpu_->spaces = editor.spaceRevision();
         // Only catalog changes can retire immutable images or reuse their addresses.
         if (gpu_->catalog != editor.catalogRevision()) gpu_->materials.invalidate();
@@ -274,6 +315,13 @@ bool Preview3D::updateGpu(const WallEditor& editor, const fp::View& view, SDL_Re
                 sources.push_back({&material.image->texture});
                 if (!material.image->straight.pixels.empty()) sources.push_back({&material.image->straight});
             }
+        }
+        if (level.automatic) for (const auto& [id,d] : level.automatic->doors) {
+            const auto fallback = [&](auto material) {
+                if (!level.materials.count(material)) sources.push_back({nullptr,materialColor(material)});
+            };
+            for (auto material : d.materials) fallback(material);
+            for (auto material : d.frames) fallback(material);
         }
         for (const auto& edge : elevations_.boundaries) {
             for (const auto* side : {&edge.left,&edge.right})
@@ -318,20 +366,48 @@ bool Preview3D::update(const WallEditor& editor, SDL_Renderer* renderer, int wid
     const bool spritesChanged = spriteRevision_ != editor.spriteRevision() ||
                                 renderedSpace_ != editor.spaceRevision();
     if (spritesChanged) syncSprites(editor);
-    if (!spritesChanged && !resize && !prepareWalls && renderedEye_ == eyeHeight && camera.angle == rendered_.angle &&
+    const bool motion = renderedMotion_ != doors.revision;
+    if (!motion && !spritesChanged && !resize && !prepareWalls && renderedEye_ == eyeHeight && camera.angle == rendered_.angle &&
         materialRevision_ == editor.materialRevision()) return true;
     if (resize) texture.reset();
+    if (motion || prepareWalls || materialRevision_ != editor.materialRevision()) {
+        doors.prepare(moving_,editor,{camera.x,camera.y});
+        auto& opaque = scene.dynamicSurfaces;
+        opaque.clear();
+        // Full opaque leaves can terminate the ray just like native opening
+        // surfaces. Retain the interval pass for cutouts and transformed UVs.
+        if (elevations_.spaces.empty()) {
+            auto& faces = moving_.faces;
+            const auto promote = [&](const fp::VerticalBand& face) {
+                if (face.masked || face.bottom != 0 || face.top != wallHeight ||
+                    face.u != 0 || face.du != 1 || face.v != 0 || face.dv != 1) return false;
+                opaque.push_back(face.surface);
+                return true;
+            };
+            faces.erase(std::remove_if(faces.begin(),faces.end(),promote),faces.end());
+        }
+    }
     if (prepareWalls) {
-        if (elevations_.spaces.empty()) prepare(scene,maskedWalls_,level,{camera.x,camera.y});
-        else {
+        if (elevations_.spaces.empty()) {
+            const bool changed = prepare(scene,maskedWalls_,level,{camera.x,camera.y},opaqueWalls_);
+            if (changed || renderedRevision_ != editor.revision() || renderedSpace_ != editor.spaceRevision()) {
+                rayGrid_.reset();
+                if (scene.walls.size() >= vortex::StaticRayGrid::minimumWalls)
+                    rayGrid_ = std::make_unique<vortex::StaticRayGrid>([&](auto visit) {
+                        for (const auto& wall : scene.walls) visit(wall.start,wall.finish);
+                    });
+            }
+        } else {
+            rayGrid_.reset();
             scene.walls.clear();
             maskedWalls_.clear();
             elevations_.prepare(level,{camera.x,camera.y});
         }
     }
-    const auto projection = fp::standardProjection(width, height, camera.angle, eyeHeight, fov);
+    const auto lens = level.game ? level.game->source.presentation.horizontalFov : 0.;
+    const auto projection = fp::standardProjection(width, height, camera.angle, eyeHeight, lens > 0 ? lens : fov);
     const fp::View view{camera, projection.columns, wallHeight, projection.planeAndSpriteFocal,
-                        scene, nullptr, {0.35, 160}};
+                        scene, rayGrid_ && rayGrid_->valid() ? rayGrid_.get() : nullptr, {0.35, 160}};
 #ifdef VORTEX_EDITOR_GPU
     if (requested != Backend::CPU && gpuError.empty()) {
         usingGpu = true;
@@ -357,6 +433,7 @@ bool Preview3D::update(const WallEditor& editor, SDL_Renderer* renderer, int wid
             return false;
         }
     }
+    renderedMotion_ = doors.revision;
     renderedRevision_ = editor.revision();
     renderedSpace_ = editor.spaceRevision();
     materialRevision_ = editor.materialRevision();
@@ -389,6 +466,7 @@ void drawPreview(Preview3D& preview, const WallEditor& editor, SDL_Window* windo
             if (io.KeyMods || preview.waitForKeyRelease) return 0;
             return int(ImGui::IsKeyDown(a)) - int(ImGui::IsKeyDown(b));
         };
+        if (ImGui::IsKeyPressed(ImGuiKey_E,false)) preview.doors.use();
         preview.navigate(editor, axis(ImGuiKey_W, ImGuiKey_S), axis(ImGuiKey_D, ImGuiKey_A), io.DeltaTime);
     }
 
@@ -416,7 +494,7 @@ void drawPreview(Preview3D& preview, const WallEditor& editor, SDL_Window* windo
         const auto text = ImGui::CalcTextSize(status);
         list->AddRectFilled(min, {min.x + text.x + 16, min.y + text.y + 8}, IM_COL32(0, 0, 0, 165));
         list->AddText({min.x + 8, min.y + 4}, IM_COL32_WHITE, status);
-        if (editor.document().supports().empty() && editor.document().sprites.empty() && !editor.regionSet().size())
+        if (editor.document().supports().empty() && editor.document().sprites.empty() && !editor.regionSet().size() && (!editor.document().automatic || editor.document().automatic->doors.empty()))
             message = "No walls yet. Draw walls in 2D.";
         else if (preview.collision && preview.overlaps({preview.camera.x, preview.camera.y}))
             message = "Insufficient clearance. Move away, place in 2D or disable collision.";

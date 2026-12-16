@@ -292,9 +292,29 @@ bool WallEditor::apply(const Change& change, bool forward) {
         if (update(items, originals, edit.id, edit.before, std::optional{edit.after})) active = edit.id;
         else if (active == edit.id) active.reset();
     };
+    if (const auto* field = std::get_if<FieldChange>(&change)) {
+        const auto& value = forward ? field->after : field->before;
+        if (value) document_.edits.insert_or_assign(field->key, *value);
+        else document_.edits.erase(field->key);
+        return true;
+    }
     if (const auto* drawing = std::get_if<DrawingChange>(&change)) {
         const auto& next = forward ? drawing->after : drawing->before;
         const auto& current = document_.automatic;
+        if (!drawing->objects.empty()) {
+            PendingEdit<SpriteId,SpriteObject> staged;
+            for (const auto& edit : drawing->objects)
+                staged.stage(edit.before?edit.before->id:edit.after->id,edit.before,edit.after,forward,originalSprites_);
+            for (const auto& edit : drawing->objects)
+                staged.publish(edit.before?edit.before->id:edit.after->id,document_.sprites,originalSprites_);
+            ++spriteRevision_;
+        }
+        if (current == next) {
+            picked_ = forward ? drawing->next : drawing->previous;
+            spriteSelection_ = document_.sprites.count(drawing->sprite)?drawing->sprite:0;
+            cancel();
+            return true;
+        }
         if (current->network != next->network) {
             ++regionRevision_;
             ++spaceRevision_;
@@ -306,7 +326,7 @@ bool WallEditor::apply(const Change& change, bool forward) {
         ++materialRevision_;
         document_.automatic = next;
         picked_ = forward ? drawing->next : drawing->previous;
-        spriteSelection_ = 0;
+        spriteSelection_ = document_.sprites.count(drawing->sprite)?drawing->sprite:0;
     } else if (const auto* edit = std::get_if<PlaneChange>(&change)) {
         document_.planes = forward ? edit->after : edit->before;
         ++materialRevision_;
@@ -394,4 +414,23 @@ void WallEditor::undo() {
 
 void WallEditor::redo() {
     if (canRedo() && apply(history_[cursor_], true)) ++cursor_;
+}
+
+bool WallEditor::publish(const WallEditor& draft) {
+    const auto& next=draft.document_;
+    if (!document_.automatic || !next.automatic || document_.game!=next.game) return false;
+    std::vector<SpriteChange> objects;
+    for (const auto& [id,s]:document_.sprites) {
+        const auto it=next.sprites.find(id);
+        if (it==next.sprites.end()) objects.push_back({s,{}});
+        else if (!(s==it->second)) objects.push_back({s,it->second});
+    }
+    for (const auto& [id,s]:next.sprites)
+        if (!document_.sprites.count(id)) objects.push_back({{},s});
+    if (objects.empty() && *document_.automatic==*next.automatic) return true;
+    if (!record(DrawingChange{document_.automatic,next.automatic,picked_,draft.picked_,
+                              std::move(objects),draft.spriteSelection_})) return false;
+    document_.next=next.next;
+    document_.nextSprite=next.nextSprite;
+    return true;
 }

@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <png.h>
 
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <random>
@@ -47,6 +48,7 @@ void decodePNG(TextureImage& image, bool sprite) {
             fractional |= alpha != 0 && alpha != 255;
             image.texture.pixels[i] = !sprite && !alpha ? vortex::Rgb{} : vortex::Rgb{pixel[0], pixel[1], pixel[2]};
         }
+        image.transparent = std::none_of(image.indices.begin(),image.indices.end(),[](auto v){return v != 0;});
         if (sprite) return;
         if (!holes) image.indices = std::vector<std::uint8_t>{};
         if (!fractional) return;

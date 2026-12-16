@@ -50,13 +50,19 @@ bool createEditorWindow(SDL_Window** window, SDL_Renderer** renderer) {
 void pollEvents(SDL_Window* window, Workspace& workspace) {
     SDL_Event event;
     const auto id = SDL_GetWindowID(window);
-    auto& preview = workspace.preview;
+    auto& preview = workspace.play.running()?workspace.play.player:workspace.preview;
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_EVENT_RENDER_DEVICE_RESET && event.render.windowID == id) {
             preview.resetGraphics();
+            workspace.author.scene.release();
             workspace.thumbnails.clear();
             workspace.spriteThumbnails.clear();
             workspace.spriteThumbnailRevision = 0;
+        }
+        if (workspace.author.looking && event.type==SDL_EVENT_MOUSE_MOTION && event.motion.windowID==id) {
+            workspace.author.motion.x+=event.motion.xrel;
+            workspace.author.motion.y+=event.motion.yrel;
+            continue;
         }
         if (preview.captured && event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == id) {
             preview.mouseDelta += event.motion.xrel;
@@ -73,6 +79,8 @@ void pollEvents(SDL_Window* window, Workspace& workspace) {
             workspace.view.navigation.cancel("window deactivated");
             if (workspace.tools.drag != WallTools::Part::None) workspace.tools.cancel();
             preview.release(window);
+            workspace.author.release(window);
+            workspace.author.cancel(workspace.tools);
             if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
         }
         if (closing) workspace.files.request(FileAction::Exit, workspace.tools);
@@ -128,6 +136,10 @@ void renderFrame(SDL_Renderer* renderer) {
 }
 
 void shutdownUI(Workspace& workspace) {
+    workspace.play.stop(workspace.window);
+    workspace.author.release(workspace.window);
+    workspace.author.scene.release();
+    workspace.preview.doors.closeAudio();
     workspace.preview.release(workspace.window);
     const auto requested = workspace.preview.requested;
     const double body = workspace.preview.bodyHeight, step = workspace.preview.maxStep;

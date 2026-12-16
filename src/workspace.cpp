@@ -1,8 +1,11 @@
 #include "workspace.h"
+#include "door_ui.h"
 #include "region_inspector.h"
+#include "game_ui.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <misc/cpp/imgui_stdlib.h>
 #include <imgui_internal.h>
 #include <vortex/core/geometry/segment.h>
 
@@ -56,6 +59,7 @@ FileAction fileMenu(bool legacy) {
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("New", mac ? "Cmd+N" : "Ctrl+N")) action = FileAction::New;
         if (ImGui::MenuItem("Open...", mac ? "Cmd+O" : "Ctrl+O")) action = FileAction::Open;
+        if (ImGui::MenuItem("Open Game Level...")) action = FileAction::Game;
         ImGui::Separator();
         if (ImGui::MenuItem("Save", mac ? "Cmd+S" : "Ctrl+S")) action = FileAction::Save;
         if (ImGui::MenuItem("Save As...", mac ? "Cmd+Shift+S" : "Ctrl+Shift+S")) action = FileAction::SaveAs;
@@ -81,19 +85,20 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
     const auto edge = tools.selectedEdge();
     const bool physical = editor.selection().kind == authoring::Kind::Wall;
     const bool vertex = editor.selection().kind == authoring::Kind::Vertex;
+    const bool door = editor.selection().kind == authoring::Kind::Door;
     const bool canDelete = editing && tools.tool != Tool::Camera && tools.tool != Tool::Region &&
-                           (vertex || edge || editor.selected() || editor.selectedSprite() || editor.selectedRegion());
+                           (door || vertex || edge || editor.selected() || editor.selectedSprite() || editor.selectedRegion());
     bool undo = false, redo = false, erase = false;
     if (ImGui::BeginMenu("Edit")) {
         undo = ImGui::MenuItem("Undo", mac ? "Cmd+Z" : "Ctrl+Z", false, editor.canUndo());
         redo = ImGui::MenuItem("Redo", mac ? "Cmd+Shift+Z" : "Ctrl+Shift+Z", false, editor.canRedo());
         ImGui::Separator();
-        erase = ImGui::MenuItem(vertex ? "Delete Vertex" : physical ? "Delete Physical Wall" : edge ? "Remove Boundary" : editor.selectedRegion() ? "Delete Region" :
+        erase = ImGui::MenuItem(door ? "Delete Door" : vertex ? "Delete Vertex" : physical ? "Delete Physical Wall" : edge ? "Remove Boundary" : editor.selectedRegion() ? "Delete Region" :
                                 editor.selectedSprite() ? "Delete Sprite" : "Delete Wall", "Delete", false, canDelete);
         ImGui::EndMenu();
     }
     if (idle && shortcutsEnabled()) {
-        if (editing && (tools.drag != WallTools::Part::None || tools.first || tools.issue.reason != authoring::Error::None) &&
+        if (editing && (tools.drag != WallTools::Part::None || tools.first || tools.multiSelect || tools.issue.reason != authoring::Error::None) &&
             ImGui::IsKeyPressed(ImGuiKey_Escape))
             tools.cancel();
         if (!ImGui::IsAnyItemActive()) {
@@ -105,6 +110,7 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
             if (canDelete)
                 erase |= ImGui::IsKeyChordPressed(ImGuiKey_Delete) || ImGui::IsKeyChordPressed(ImGuiKey_Backspace);
             if (ImGui::IsKeyChordPressed(ImGuiKey_V)) tools.setTool(Tool::Select);
+            if (editor.document().automatic && ImGui::IsKeyChordPressed(ImGuiKey_D)) tools.setTool(Tool::Door);
             if (ImGui::IsKeyChordPressed(ImGuiKey_W)) tools.setTool(Tool::Wall);
             if (ImGui::IsKeyChordPressed(ImGuiKey_C)) tools.setTool(Tool::Camera);
             if (ImGui::IsKeyChordPressed(ImGuiKey_S)) tools.setTool(Tool::Sprite);
@@ -120,12 +126,17 @@ void editMenu(WallTools& tools, bool idle, bool editing) {
                 }
             }
             if (tools.tool == Tool::Sprite && ImGui::IsKeyPressed(ImGuiKey_Escape)) tools.setTool(Tool::Select);
-            if (ImGui::IsKeyChordPressed(ImGuiKey_G)) tools.snap = !tools.snap;
+            if (ImGui::IsKeyChordPressed(ImGuiKey_G)) {
+                auto grid = tools.grid;
+                grid.snap = !grid.snap;
+                tools.changeGrid(grid);
+            }
         }
     }
     if (undo || redo || erase) tools.cancel();
     if (undo) editor.undo();
     else if (redo) editor.redo();
+    else if (erase && door) tools.apply(authoring::EditDoor{editor.selection().id,std::nullopt});
     else if (erase && vertex) tools.apply(authoring::Join{editor.selection().id});
     else if (erase && physical) {
         if (tools.apply(authoring::ErasePanel{edge})) editor.pick({authoring::Kind::Edge,edge});
@@ -211,6 +222,11 @@ bool resourceRow(Workspace& workspace, std::uint16_t id, const Resource& resourc
     const float line = ImGui::GetTextLineHeightWithSpacing();
     ImGui::PushID(id);
     const bool clicked = ImGui::Selectable("##item", selected, 0, {0, 2 * line});
+    if (ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload(std::is_same_v<Resource, Material>?"LEVEL_MATERIAL":"LEVEL_OBJECT",&id,sizeof(id));
+        ImGui::TextUnformatted(resource.name.c_str());
+        ImGui::EndDragDropSource();
+    }
     ImGui::PopID();
     if (ImGui::IsItemVisible()) {
         if constexpr (std::is_same_v<Resource, Material>) swatch(workspace, id, &resource, pos, 2 * line);
@@ -241,7 +257,8 @@ void spriteResources(Workspace& workspace, bool narrow) {
     if (ImGui::Button(narrow ? "Replace..." : "Replace PNG...", {-1, 0})) workspace.files.importSprite(editor.activeSprite);
     ImGui::EndDisabled();
     for (const auto& [id, resource] : editor.document().spriteResources)
-        if (resourceRow(workspace, id, resource, editor.activeSprite == id)) editor.activeSprite = id;
+        if ((workspace.resourceFilter.empty() || ImStristr(resource.name.c_str(),nullptr,workspace.resourceFilter.c_str(),nullptr)) &&
+            resourceRow(workspace, id, resource, editor.activeSprite == id)) editor.activeSprite = id;
     if (editor.activeSprite && ImGui::TreeNode("Instances")) {
         bool any = false;
         for (const auto& [id, sprite] : editor.document().sprites) {
@@ -250,6 +267,7 @@ void spriteResources(Workspace& workspace, bool narrow) {
             const auto label = "Sprite #" + std::to_string(id);
             if (ImGui::Selectable(label.c_str(), editor.selectedSprite() == &sprite)) {
                 workspace.tools.setTool(WallTools::Tool::Select);
+                workspace.tools.cancel();
                 editor.selectSprite(id);
             }
         }
@@ -284,6 +302,8 @@ void resources(Workspace& workspace) {
     }
     if (!workspace.resources) return;
     if (ImGui::Begin("Resources", &workspace.resources)) {
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##filter","Find resources",&workspace.resourceFilter);
         const bool narrow = ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize("Import Texture...").x +
                             2 * ImGui::GetStyle().FramePadding.x;
         if (ImGui::Button(narrow ? "Import..." : "Import Texture...", {-1, 0}))
@@ -297,7 +317,8 @@ void resources(Workspace& workspace) {
         ImGui::SeparatorText("Materials");
         if (materials.empty()) ImGui::TextWrapped("Import a PNG or BMP to create a material.");
         for (const auto& [id, material] : materials)
-            if (resourceRow(workspace, id, material, editor.activeMaterial == id)) editor.activeMaterial = id;
+            if ((workspace.resourceFilter.empty() || ImStristr(material.name.c_str(),nullptr,workspace.resourceFilter.c_str(),nullptr)) &&
+                resourceRow(workspace, id, material, editor.activeMaterial == id)) editor.activeMaterial = id;
         spriteResources(workspace, narrow);
     }
     ImGui::End();
@@ -413,19 +434,23 @@ void automaticInspector(Workspace& workspace) {
     const auto& net = *drawing->network;
     const auto selection = tools.editor.selection();
     const auto id = selection.id;
+    if (selection.kind == Kind::Door) return doorInspector(workspace,id);
     if (selection.kind == Kind::Face) {
         inspectRegion(workspace,id);
         return;
     }
-    if (selection.kind == Kind::Vertex) {
-        ImGui::Text("Vertex #%llu", static_cast<unsigned long long>(id));
-        auto p = net.vertices.at(id);
-        ImGui::BeginDisabled(workspace.preview.active);
+    const auto coordinates = [&](VertexId vertex) {
+        ImGui::Text("Vertex #%llu",static_cast<unsigned long long>(vertex));
+        auto p = net.vertices.at(vertex);
         ImGui::SetNextItemWidth(-2*ImGui::GetFontSize());
         bool changed = ImGui::InputDouble("X",&p.x,0,0,"%.17g",ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SetNextItemWidth(-2*ImGui::GetFontSize());
         changed |= ImGui::InputDouble("Y",&p.y,0,0,"%.17g",ImGuiInputTextFlags_EnterReturnsTrue);
-        if (changed) tools.apply(Move{id,p});
+        if (changed) tools.apply(Move{vertex,p});
+    };
+    if (selection.kind == Kind::Vertex) {
+        ImGui::BeginDisabled(workspace.preview.active);
+        coordinates(id);
         ImGui::EndDisabled();
         if (!workspace.preview.active && ImGui::Button("Delete vertex",{-1,0})) tools.apply(Join{id});
         if (tools.issue.reason == Error::JoinFinish) {
@@ -435,8 +460,10 @@ void automaticInspector(Workspace& workspace) {
         }
         ImGui::SeparatorText("Incident edges");
         for (auto e : net.edges)
-            if ((e.a == id || e.b == id) && ImGui::Selectable(("Edge #" + std::to_string(e.id)).c_str()))
+            if ((e.a == id || e.b == id) && ImGui::Selectable(("Edge #" + std::to_string(e.id)).c_str())) {
+                tools.cancel();
                 tools.editor.pick({Kind::Edge,e.id});
+            }
         return;
     }
     const auto key = tools.selectedEdge();
@@ -452,9 +479,11 @@ void automaticInspector(Workspace& workspace) {
                     static_cast<unsigned long long>(panel->second.id));
         inspectPanel(workspace,*drawing,it-net.edges.begin(),panel->second);
     } else ImGui::TextDisabled("Open boundary");
-    if (!active) inspectTrims(workspace,*drawing,it-net.edges.begin());
+    inspectTrims(workspace,*drawing,it-net.edges.begin());
     ImGui::BeginDisabled(workspace.preview.active);
     ImGui::SeparatorText("Boundary");
+    if (active && ImGui::Button("Convert to Door",{-1,0}))
+        tools.apply(EditDoor{key,doorFromEdge(*drawing,key)});
     if (ImGui::Button(active ? "Make opening" : hasPanel ? "Restore wall" : "Add wall",{-1,0})) {
         if (tools.apply(SetWall{key,!active,hasPanel ? std::nullopt : tools.editor.activeMaterial}))
             tools.editor.pick({Kind::Edge,key});
@@ -475,6 +504,14 @@ void automaticInspector(Workspace& workspace) {
         tools.apply(OpenSpan{key,vortex::segmentPoint(a,b,1./3),vortex::segmentPoint(a,b,2./3)});
     if (ImGui::Button("Remove boundary",{-1,0})) tools.apply(Remove{key});
     ImGui::SetItemTooltip("Delete the entire edge. Faces may merge or open to the exterior.");
+    if (ImGui::TreeNode("Endpoint coordinates")) {
+        for (auto vertex : {it->a,it->b}) {
+            ImGui::PushID(vertex == it->a ? "A" : "B");
+            coordinates(vertex);
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
     ImGui::EndDisabled();
 }
 
@@ -665,8 +702,23 @@ FileAction menuBar(Workspace& workspace) {
         const bool idle = workspace.files.stage() == FileStage::Idle;
         ImGui::BeginDisabled(!idle);
         action = fileMenu(!workspace.tools.editor.document().automatic);
-        editMenu(workspace.tools, idle, !workspace.preview.active);
+        editMenu(workspace.tools, idle && !workspace.author.looking && !workspace.author.dragging, !workspace.preview.active);
         if (ImGui::BeginMenu("View")) {
+            ImGui::MenuItem("Grid Settings",nullptr,&workspace.tools.settingsOpen);
+            if (ImGui::MenuItem("Fit Level")) {
+                workspace.viewport = true;
+                workspace.preview.active = false;
+                if (workspace.author.active) workspace.author.fit=true;
+                else workspace.view.fitRequested = true;
+            }
+            if (ImGui::BeginMenu("Map layers")) {
+                auto& tools = workspace.tools;
+                ImGui::MenuItem("Vertices",nullptr,&tools.showVertices);
+                ImGui::MenuItem("Open boundaries",nullptr,&tools.showBoundaries);
+                ImGui::MenuItem("Sprites and entities",nullptr,&tools.showSprites);
+                ImGui::MenuItem("Dynamic elements",nullptr,&tools.showDynamics);
+                ImGui::EndMenu();
+            }
             ImGui::MenuItem("Resources", nullptr, &workspace.resources);
             ImGui::MenuItem("Viewport", nullptr, &workspace.viewport);
             ImGui::MenuItem("Inspector", nullptr, &workspace.inspector);
@@ -680,7 +732,10 @@ FileAction menuBar(Workspace& workspace) {
                         preview.selectBackend(option);
                 }
                 ImGui::Separator();
-                ImGui::TextDisabled("Preview: %s", preview.texture ? (preview.usingGpu ? "GPU" : "CPU") : "Idle");
+                const auto& author=workspace.author;
+                const auto* backend=author.active && author.scene.texture ? (author.scene.metalOrGpu?"GPU":"CPU") :
+                    preview.texture ? (preview.usingGpu?"GPU":"CPU") : "Idle";
+                ImGui::TextDisabled("Viewport  %s",backend);
                 if (!preview.gpuApi.empty()) ImGui::TextDisabled("Device: %s", preview.gpuApi.c_str());
                 if (!preview.gpuError.empty()) {
                     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 22 * ImGui::GetFontSize());
@@ -736,8 +791,24 @@ void loadWorkspace(Workspace& workspace) {
     };
     handler.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line) {
         auto& w = *static_cast<Workspace*>(entry);
+        const std::string_view setting(line);
+        if (setting.substr(0,5) == "Grid=") readGridPreference(setting.substr(5),w.tools.defaults);
+        if (setting.substr(0,5) == "Game.") {
+            const auto eq = setting.find('=');
+            if (eq != setting.npos && eq > 5)
+                w.files.gamePaths[std::string(setting.substr(5,eq-5))] = setting.substr(eq+1);
+        }
         w.view.navigation.read(line);
         w.preview.readNavigation(line);
+        auto& a=w.author;
+        float speed,sensitivity,step,walk;
+        int grid,vertical,local;
+        if (std::sscanf(line,"Flight=%f,%f,%f,%d,%d,%d,%f",&speed,&sensitivity,&step,&grid,&vertical,&local,&walk)==7 &&
+            speed>=8 && speed<=1024 && sensitivity>=.0002f && sensitivity<=.012f && step>=.01f && step<=4096 &&
+            walk>=1 && walk<=4096) {
+            a.speed=speed; a.sensitivity=sensitivity; a.zStep=step; a.grid3D=grid; a.verticalGrid=vertical; a.local=local;
+            w.preview.walkSpeed=walk;
+        }
         int zoom, resources, viewport, inspector;
         if (std::strcmp(line, "Backend=CPU") == 0) w.preview.selectBackend(Backend::CPU);
         if (std::strcmp(line, "Backend=GPU") == 0) w.preview.selectBackend(Backend::GPU);
@@ -757,7 +828,14 @@ void loadWorkspace(Workspace& workspace) {
         out->appendf("[Vortex][Workspace]\nZoom=%d\nPanels=%d,%d,%d\nBackend=%s\n",
                      w.zoomPercent, w.resources, w.viewport, w.inspector,
                      w.preview.requested == Backend::GPU ? "GPU" : w.preview.requested == Backend::CPU ? "CPU" : "Automatic");
+        const auto& a=w.author;
+        out->appendf("Flight=%.9g,%.9g,%.9g,%d,%d,%d,%.9g\n",a.speed,a.sensitivity,a.zStep,a.grid3D,a.verticalGrid,a.local,w.preview.walkSpeed);
+        out->appendf("Player=%.17g,%d\n",w.preview.slide.radius,w.preview.collision);
         out->appendf("Walking=%.17g,%.17g,%.17g\n",w.preview.eyeOffset,w.preview.bodyHeight,w.preview.maxStep);
+        for (const auto& [key,path] : w.files.gamePaths)
+            if (!path.empty() && path.find_first_of("\r\n") == path.npos)
+                out->appendf("Game.%s=%s\n",key.c_str(),path.c_str());
+        out->appendf("Grid=%s\n",gridPreference(w.tools.defaults).c_str());
         const auto& n = w.view.navigation;
         out->appendf("Navigation=%d,%.8g,%.8g,%d,%d,%d\n\n", int(n.profile), n.zoom, n.scroll,
                      n.invertX, n.invertY, n.invertZoom);
@@ -775,26 +853,41 @@ void loadWorkspace(Workspace& workspace) {
 }
 
 bool drawWorkspace(Workspace& workspace) {
-    workspace.preview.retireDocument(workspace.tools.editor);
+    auto& tools = workspace.tools;
+    if (workspace.displayed != tools.editor.resetRevision()) {
+        workspace.displayed = tools.editor.resetRevision();
+        workspace.resourceFilter.clear();
+        tools.loadGrid();
+        if (tools.editor.document().game) {
+            workspace.view.fitRequested = true;
+            workspace.viewport = true;
+            workspace.preview.active = false;
+        }
+    }
+    workspace.preview.retireDocument(tools.editor);
+    workspace.preview.syncGeometry(tools.editor);
+    if (!workspace.play.running() && (workspace.preview.active || workspace.preview.doors.design)) workspace.preview.doors.tick(tools.editor,workspace.preview,std::min(.1,double(ImGui::GetIO().DeltaTime)));
     auto preferences = [&] {
         return std::make_tuple(workspace.zoomPercent, workspace.resources, workspace.viewport, workspace.inspector, workspace.preview.requested);
     };
     const auto previous = preferences();
-    const auto action = menuBar(workspace);
+    const bool playing=workspace.play.running();
+    const auto action = playing ? FileAction::None : menuBar(workspace);
     if (workspace.resetLayout) buildLayout(workspace);
     ImGui::DockSpaceOverViewport(dockspace);
 
+    if (!playing) tools.gridPanel();
+    ImGui::BeginDisabled(playing);
     resources(workspace);
+    ImGui::EndDisabled();
     bool visible = false;
     if (workspace.viewport) {
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_DockingEmptyBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
-        visible = ImGui::Begin("Viewport", &workspace.viewport,
+        visible = ImGui::Begin("Viewport", playing?nullptr:&workspace.viewport,
                                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         if (visible && workspace.viewport)
-            drawViewport(workspace.view, workspace.tools, workspace.preview, workspace.window,
-                         workspace.files.stage() == FileStage::Idle && action == FileAction::None,
-                         workspace.spriteThumbnails);
+            drawViewport(workspace,workspace.files.stage()==FileStage::Idle && action==FileAction::None);
         ImGui::End();
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
@@ -802,11 +895,21 @@ bool drawWorkspace(Workspace& workspace) {
     if (!visible || !workspace.viewport) {
         workspace.view.navigation.cancel("viewport hidden");
         workspace.preview.release(workspace.window);
+        workspace.play.player.release(workspace.window);
+        workspace.author.release(workspace.window);
+        workspace.author.cancel(tools);
         if (workspace.tools.tool == WallTools::Tool::Camera) workspace.tools.first.reset();
     }
+    ImGui::BeginDisabled(workspace.play.running());
     if (workspace.inspector) {
         if (ImGui::Begin("Inspector", &workspace.inspector)) {
             auto& editor = workspace.tools.editor;
+            const auto& group = workspace.tools.group;
+            if (workspace.tools.multiSelect && group.vertices.size()+group.sprites.size() > 1) {
+                ImGui::Text("Move %zu vertices, %zu objects",group.vertices.size(),group.sprites.size());
+                ImGui::SetItemTooltip("Ctrl/Cmd-click to toggle members. Drag any member to move together.");
+            }
+            gameInspector(workspace.tools);
             const auto pick = editor.selection();
             if (editor.selected() || editor.selectedSprite() || editor.selectedRegion() || pick.id) {
                 if (pick.id) {
@@ -829,7 +932,22 @@ bool drawWorkspace(Workspace& workspace) {
         }
         ImGui::End();
     }
-    resolveMerge(workspace.tools);
+    ImGui::EndDisabled();
+    if (!playing) resolveMerge(workspace.tools);
+    if (!workspace.play.error.empty()) {
+        ImGui::OpenPopup("Playback unavailable");
+        if (ImGui::BeginPopupModal("Playback unavailable",nullptr,ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextWrapped("%s",workspace.play.error.c_str());
+            if (ImGui::Button("Return to editor")) { workspace.play.error.clear(); ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Vortex Preview")) {
+                workspace.play.native=false;
+                workspace.play.start(workspace);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+    }
     if (previous != preferences()) ImGui::MarkIniSettingsDirty();
     workspace.files.request(action, workspace.tools);
     workspace.files.draw(workspace.window, workspace.tools);

@@ -1,5 +1,6 @@
 #include "document_ui.h"
 #include "document.h"
+#include "game.h"
 #include "viewport.h"
 
 #include <SDL3/SDL.h>
@@ -56,8 +57,8 @@ void DocumentUI::importTexture(std::optional<std::uint16_t> replace) {
 void DocumentUI::request(FileAction action, WallTools& tools) {
     if (stage_ != FileStage::Idle || action == FileAction::None) return;
     // An OS close request may arrive during a valid Inspector edit or drag.
-    tools.editor.commit();
     if (tools.drag != WallTools::Part::None) tools.cancel();
+    else tools.editor.commit();
     if (action == FileAction::Migrate) {
         try {
             migration_ = std::make_shared<LevelDocument>(migrateDocument(tools.editor.document()));
@@ -83,6 +84,7 @@ void DocumentUI::proceed(WallTools& tools) {
         tools.setTool(WallTools::Tool::Wall);
         path_.clear();
         break;
+    case FileAction::Game: stage_ = FileStage::Game; break;
     case FileAction::Open: stage_ = FileStage::Opening; break;
     case FileAction::Exit: stage_ = FileStage::Exit; break;
     default: break;
@@ -118,7 +120,7 @@ void DocumentUI::save(fs::path path, WallTools& tools) {
     }
     try {
         const auto& level = tools.editor.document();
-        if (!level.automatic && saveVersion(level) != level.legacyVersion && stage_ != FileStage::Upgrade) {
+        if (!level.automatic && contentVersion(level) != level.legacyVersion && stage_ != FileStage::Upgrade) {
             overwrite_ = std::move(path);
             stage_ = FileStage::Upgrade;
             return;
@@ -129,7 +131,7 @@ void DocumentUI::save(fs::path path, WallTools& tools) {
         return;
     }
     path_ = std::move(path);
-    tools.editor.markSaved(saveVersion(tools.editor.document()));
+    tools.editor.markSaved(contentVersion(tools.editor.document()));
     proceed(tools);
 }
 
@@ -175,12 +177,15 @@ void DocumentUI::fileChosen(fs::path path, WallTools& tools) {
 }
 
 void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
-    const std::string name = path_.empty() ? "Untitled" : path_.filename().u8string();
+    const auto& game = tools.editor.document().game;
+    const auto name = path_.empty() ? (game ? game->source.name + " (copy)" : std::string("Untitled"))
+                                    : path_.filename().u8string();
     const auto title = name + (tools.editor.dirty() ? " *" : "") + " - Vortex Editor";
     if (title != title_ && SDL_SetWindowTitle(window, title.c_str())) title_ = title;
 
     if (stage_ == FileStage::Idle || stage_ == FileStage::Exit) return;
 
+    if (stage_ == FileStage::Game) return drawBrowser(window,tools);
     constexpr char popup[] = "Vortex Editor###Document";
     if (!ImGui::IsPopupOpen(popup)) ImGui::OpenPopup(popup);
     if (!ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
@@ -203,18 +208,19 @@ void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
         if (error) ImGui::TextUnformatted(error_.c_str());
         else if (migrate) {
             const auto& level = tools.editor.document();
-            ImGui::TextWrapped("Create and open a new v7 copy of %s?", name.c_str());
+            ImGui::TextWrapped("Create and open a new v%u copy of %s?", saveVersion(*migration_),name.c_str());
             ImGui::Text("%zu walls and %zu contours become %zu edges and %zu bounded faces.",
                         level.walls.size(), level.regions.size(), migration_->automatic->network->edges.size(),
                         migration_->automatic->faces.size());
             ImGui::TextWrapped("Closed loops gain surfaces. Existing contours supply finishes and may split walls. "
                                "The exterior loses global planes. The original stays unchanged.");
-        } else if (upgrade) ImGui::TextWrapped("These edits require legacy v5. Save as v5 with the historical geometry?");
+        } else if (upgrade) ImGui::TextWrapped("These edits require v5 content. Save the historical geometry in a v%u file?",
+                                             saveVersion(tools.editor.document()));
         else if (confirm) ImGui::Text("Save changes to %s?", name.c_str());
         else ImGui::Text("Replace %s?", overwrite_.filename().u8string().c_str());
         ImGui::Spacing();
         if (!error) {
-            if (ImGui::Button(migrate ? "Choose new file..." : upgrade ? "Save v5" : confirm ? "Save" : "Replace")) respond(FileChoice::Save, tools);
+            if (ImGui::Button(migrate ? "Choose new file..." : upgrade ? "Save changes" : confirm ? "Save" : "Replace")) respond(FileChoice::Save, tools);
             ImGui::SameLine();
             if (confirm) {
                 if (ImGui::Button("Don't Save")) respond(FileChoice::Discard, tools);
@@ -226,6 +232,14 @@ void DocumentUI::draw(SDL_Window* window, WallTools& tools) {
         ImGui::SetItemDefaultFocus();
     }
     ImGui::PopTextWrapPos();
-    if (stage_ == FileStage::Idle || stage_ == FileStage::Exit) ImGui::CloseCurrentPopup();
+    if (stage_ == FileStage::Idle || stage_ == FileStage::Exit || stage_ == FileStage::Game) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
+}
+
+std::future<std::string> browseGamePath(SDL_Window* window, bool directory) {
+    auto result = std::make_unique<std::promise<std::string>>();
+    auto future = result->get_future();
+    if (directory) SDL_ShowOpenFolderDialog(chosen,result.release(),window,nullptr,false);
+    else SDL_ShowOpenFileDialog(chosen,result.release(),window,nullptr,0,nullptr,false);
+    return future;
 }

@@ -15,43 +15,40 @@ ImVec2 screen(const Viewport2D& view, Point2D p) {
 }
 
 // Screen distances choose a target. Pass the unprojected query to Core.
-Target targetAt(const Viewport2D& view, const WallTools& tools, ImVec2 mouse, bool drawing) {
-    const auto raw = view.screenToWorld({mouse.x, mouse.y});
-    const auto grid = drawing ? tools.snapped(raw) : raw;
-    Target result{grid,grid};
-    const auto& drawingData = tools.editor.document().automatic;
-    if (!drawingData || (drawing && tools.bypass)) return result;
-    const auto& net = *drawingData->network;
-    const float ui = ImGui::GetStyle().FontScaleMain;
-    const auto distance = [&](Point2D p) {
-        const auto v = screen(view,p);
-        return std::hypot(v.x-mouse.x, v.y-mouse.y);
-    };
-    float radius = 8*ui;
-    if (drawing || !ImGui::GetIO().KeyAlt) {
-        for (const auto& [id,p] : net.vertices) {
-            const float d = distance(p);
-            if (d <= radius) {
-                radius = d;
-                result = {p,p,id};
-            }
-        }
-        if (result.vertex) return result;
+Target targetAt(const Viewport2D& view,const WallTools& tools,ImVec2 mouse,bool drawing) {
+    const auto raw = view.screenToWorld({mouse.x,mouse.y});
+    auto options = tools.grid;
+    if (drawing && (!options.snap || tools.bypass)) return {raw,raw};
+    if (!drawing) {
+        if (!tools.editor.document().automatic) return {raw,raw};
+        const bool overview = tools.editor.document().game && view.zoom() < .35;
+        options.vertices = tools.showVertices && !overview && !ImGui::GetIO().KeyAlt;
+        options.segments = true;
+        options.midpoints = options.intersections = false;
     }
-    radius = 6*ui;
-    for (auto e : net.edges) {
-        const auto a = net.vertices.at(e.a), b = net.vertices.at(e.b);
-        const double margin = radius / view.screenUnitsPerWorldUnit();
-        if (raw.x < a.x-margin || raw.x > b.x+margin || raw.y < std::min(a.y,b.y)-margin ||
-            raw.y > std::max(a.y,b.y)+margin) continue;
-        const auto d = distance(vortex::closestSegmentPoint(a,b,raw));
-        if (d > radius) continue;
-        radius = d;
-        const auto projected = vortex::closestSegmentPoint(a,b,grid);
-        const bool onGrid = projected.x == grid.x && projected.y == grid.y;
-        result = {onGrid ? grid : raw, onGrid ? grid : vortex::closestSegmentPoint(a,b,raw), 0, e.id};
-    }
-    return result;
+    const double radius = (drawing ? options.radius : 8.)/view.zoom();
+    SnapRequest request{raw,drawing ? options.placement(raw) : raw,radius};
+    request.pick = !drawing;
+    request.hideOpen = !tools.showBoundaries;
+    request.anchor = tools.first;
+    if (!request.anchor && !tools.outline.empty()) request.anchor = tools.outline.back();
+    return tools.index.resolve(tools.editor,options,request);
+}
+
+Target WallTools::motion(const Viewport2D& view,Point2D anchor,Point2D delta) const {
+    const Point2D cursor{anchor.x+delta.x,anchor.y+delta.y};
+    if (bypass || !grid.snap) return {cursor,cursor};
+    const auto target = grid.movement(anchor,delta);
+    if (!grid.captureMoves && !grid.horizontal && !grid.vertical)
+        return {target,target,0,0,(grid.relative || grid.absolute) ? Capture::Lattice : Capture::Free};
+    auto options = grid;
+    if (!grid.captureMoves)
+        options.vertices = options.segments = options.intersections = options.midpoints = false;
+    SnapRequest request{cursor,target,grid.radius/view.zoom(),anchor,&group};
+    request.hideOpen = !showBoundaries;
+    if (const auto* wall = editor.selected()) request.ignoreWall = wall->id;
+    request.ignoreRegion = editor.selectedRegion();
+    return index.resolve(editor,options,request);
 }
 
 // A coarse snap must not turn a valid insertion into a duplicate endpoint.
@@ -99,8 +96,8 @@ Hit hitAt(const Viewport2D& view, const WallTools& tools, ImVec2 mouse, const Pr
         }
     }
     // Wall endpoints first, then the closest sprite marker, then wall bodies.
-    if (!target.vertex && part != Part::A && part != Part::B) {
-        float nearest = 14 * ui;
+    if (tools.showSprites && !target.vertex && part != Part::A && part != Part::B) {
+        float nearest = (tools.editor.document().game && view.zoom() < .36 ? 4 : 14) * ui;
         for (const auto& [key, sprite] : tools.editor.document().sprites) {
             const float d = distance(screen(view, sprite.position));
             if (d <= nearest) {
@@ -125,7 +122,9 @@ Hit hitAt(const Viewport2D& view, const WallTools& tools, ImVec2 mouse, const Pr
             else if (target.edge) {
                 hit.edge = target.edge;
                 const auto panel = panels.find(target.edge);
-                if (!io.KeyAlt && panel != panels.end() && panel->second.active)
+                const auto door = io.KeyAlt ? 0 : authoring::doorAt(*automatic,target.edge);
+                if (door) hit.pick = {Kind::Door,door};
+                else if (!io.KeyAlt && panel != panels.end() && panel->second.active)
                     hit.pick = {Kind::Wall,panel->second.id};
                 else hit.pick = {Kind::Edge,target.edge};
             } else if (distance(screen(view,{preview.camera.x,preview.camera.y})) <= 7*ui)
@@ -153,11 +152,81 @@ Hit hitAt(const Viewport2D& view, const WallTools& tools, ImVec2 mouse, const Pr
     return {};
 }
 
-void selectHit(WallTools& tools, const Hit& hit, Point2D world) {
+// Ctrl/Command toggles the endpoints of an edge, a vertex or an object.
+// A plain drag on any member translates the entire retained selection.
+void WallTools::selectGroup(EdgeId edge,VertexId vertex,SpriteId sprite,bool extend,Point2D world) {
+    const auto& doc = editor.document();
+    if (!doc.automatic) return;
+    VertexId second = 0;
+    if (edge) {
+        const auto& net = *doc.automatic->network;
+        for (auto e : net.edges) if (e.id == edge) {
+            vertex = e.a;
+            second = e.b;
+            break;
+        }
+    }
+    const bool member = sprite ? group.sprites.count(sprite) :
+        vertex && group.vertices.count(vertex) && (!second || group.vertices.count(second));
+    // A wall click acquires both endpoints for this drag. Only an explicit
+    // multi-selection should keep them together on the next vertex click.
+    if (!extend && (!multiSelect || !member)) group = {};
+    multiSelect = extend || (multiSelect && member);
+    group.shift = {};
+    if (!vertex && !sprite) return;
+    if (extend && member) {
+        group.vertices.erase(vertex);
+        group.vertices.erase(second);
+        group.sprites.erase(sprite);
+        drag = Part::None;
+        return;
+    }
+    if (sprite) {
+        group.sprites.insert(sprite);
+        pivot = doc.sprites.at(sprite).position;
+    } else {
+        const auto& points = doc.automatic->network->vertices;
+        group.vertices.insert(vertex);
+        pivot = points.at(vertex);
+        if (second) {
+            group.vertices.insert(second);
+            if (vortex::closestSegmentFraction(pivot,points.at(second),world) > .5) pivot = points.at(second);
+        }
+    }
+    if (group.vertices.size()+group.sprites.size() > 1) drag = Part::Group;
+}
+
+void selectHit(WallTools& tools, const Hit& hit, Point2D world,bool extend) {
     auto& editor = tools.editor;
     tools.issue = {};
     tools.grab = world;
+    tools.feedback = {};
     tools.drag = hit.part;
+    if (!extend && (hit.pick.kind!=authoring::Kind::Face || !tools.planes.count(hit.pick.id)))
+        tools.planes.clear();
+    tools.mechanism=0;
+    if (hit.pick.kind==authoring::Kind::Face) {
+        if (extend && tools.planes.count(hit.pick.id)) tools.planes.erase(hit.pick.id);
+        else tools.planes[hit.pick.id]=false;
+    }
+    if (editor.document().automatic)
+        tools.selectGroup(hit.edge,hit.part == Part::Shared ? hit.pick.id : 0,
+                          hit.part == Part::Sprite ? hit.id : 0,extend,world);
+    if (hit.pick.kind == authoring::Kind::Door) {
+        const auto& d = *editor.document().automatic;
+        const auto& pieces = d.doors.at(hit.pick.id).edges;
+        for (auto e : d.network->edges) {
+            if (std::find(pieces.begin(),pieces.end(),e.id) == pieces.end()) continue;
+            for (auto v : {e.a,e.b}) {
+                if (tools.drag == Part::None) tools.group.vertices.erase(v);
+                else tools.group.vertices.insert(v);
+            }
+        }
+    }
+    if (extend && tools.drag == Part::None && (hit.edge || hit.part == Part::Shared || hit.part == Part::Sprite)) {
+        editor.select(0);
+        return;
+    }
     if (hit.part == Part::Sprite) editor.selectSprite(hit.id);
     else if (hit.pick.id) {
         editor.pick(hit.pick);
@@ -211,7 +280,7 @@ void WallTools::contextMenu(const Viewport2D& view, bool hovered, Preview3D& pre
         const auto mouse = ImGui::GetMousePos();
         auto hit = hitAt(view,*this,mouse,preview);
         if (hit.edge || hit.part == Part::Shared) {
-            selectHit(*this,hit,view.screenToWorld({mouse.x,mouse.y}));
+            selectHit(*this,hit,view.screenToWorld({mouse.x,mouse.y}),false);
             drag = Part::None;
             insertion = insertionAt(view,*this,mouse,hit.edge);
             ImGui::OpenPopup("Edit boundary");
@@ -228,9 +297,15 @@ void WallTools::contextMenu(const Viewport2D& view, bool hovered, Preview3D& pre
             const auto p = vortex::segmentPoint(a,b,t);
             list->AddCircleFilled(screen(view,p),6*ImGui::GetStyle().FontScaleMain,IM_COL32(103,205,244,255));
             ImGui::TextDisabled("%.3f, %.3f",p.x,p.y);
-            if (ImGui::MenuItem("Insert Vertex",nullptr,false,t>0 && t<1)) apply(Split{edge,insertion});
+            if (editor.selection().kind == Kind::Wall && ImGui::MenuItem("Convert to Door"))
+                apply(EditDoor{edge,doorFromEdge(*editor.document().automatic,edge)});
+            else if (ImGui::MenuItem("Insert Vertex",nullptr,false,t>0 && t<1)) apply(Split{edge,insertion});
             break;
         }
+    } else if (editor.selection().kind == Kind::Door) {
+        const auto key = editor.selection().id;
+        if (ImGui::MenuItem("Convert to Wall")) apply(EditDoor{key,std::nullopt,true});
+        if (ImGui::MenuItem("Delete Door")) apply(EditDoor{key,std::nullopt});
     } else if (editor.selection().kind == Kind::Vertex && ImGui::MenuItem("Delete Vertex"))
         apply(Join{editor.selection().id});
     ImGui::EndPopup();

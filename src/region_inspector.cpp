@@ -4,7 +4,6 @@
 #include <imgui.h>
 #include <string>
 
-namespace {
 std::optional<std::uint16_t> finish(Workspace& w, const char* label, std::optional<std::uint16_t> material) {
     ImGui::PushID(label);
     ImGui::SeparatorText(label);
@@ -28,7 +27,6 @@ std::optional<std::uint16_t> finish(Workspace& w, const char* label, std::option
     ImGui::PopID();
     return changed ? material : std::nullopt;
 }
-}
 
 static void heightField(Workspace& w, RegionId id, bool ceiling) {
     auto& editor = w.tools.editor;
@@ -47,7 +45,7 @@ static void heightField(Workspace& w, RegionId id, bool ceiling) {
         else editor.commit();
     }
     ImGui::SameLine();
-    const int step = w.tools.snap ? w.tools.interval : 1;
+    const double step = w.tools.grid.snap ? w.tools.grid.interval : 1;
     const bool down = ImGui::Button("-");
     ImGui::SameLine();
     if (ImGui::Button("+") || down) {
@@ -66,6 +64,15 @@ void inspectTrims(Workspace& w, const authoring::Drawing& drawing, std::size_t i
     const auto left = net.faceIds[sides.left], right = net.faceIds[sides.right];
     const auto a = left ? drawing.faces.at(left) : Face{};
     const auto b = right ? drawing.faces.at(right) : Face{};
+    for (auto kind : {Finish::BandLeft,Finish::BandRight}) {
+        const auto& overrides = drawing.vertical->overrides;
+        const auto it = overrides.find({edge,kind});
+        if (it == overrides.end()) continue;
+        if (auto m = finish(w,kind == Finish::BandLeft ? "Left band" : "Right band",it->second))
+            w.tools.apply(PaintTrim{0,kind,*m,edge});
+    }
+    const auto panel = drawing.vertical->panels.find(edge);
+    if (panel != drawing.vertical->panels.end() && panel->second.active) return;
     const auto field = [&](Finish kind, const char* label, std::uint16_t base) {
         const auto& overrides = drawing.vertical->overrides;
         const auto it = overrides.find({edge,kind});

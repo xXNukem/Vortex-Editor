@@ -6,16 +6,26 @@
 
 ## Current regional path
 
-VE-014 established the base revision in `VORTEX_ENGINE_REVISION`. The current editor uses a locally extended installed SDK. [Build instructions](../README.md#local-editor-and-engine-pairing) give the tested source fingerprint. Pass `VORTEX_EDITOR_EXPECT_FINGERPRINT` to enforce it. The historical revision notes below describe their respective integration stages.
+ARCH-022 established the base revision in `VORTEX_ENGINE_REVISION`. The current editor uses a locally extended installed SDK. [Build instructions](../README.md#local-editor-and-engine-pairing) give the tested source fingerprint. Pass `VORTEX_EDITOR_EXPECT_FINGERPRINT` to enforce it. The historical revision notes below describe their respective integration stages.
 
 - The SDL observer records device identity and pinch increments. The Dear ImGui backend delivers wheel deltas once. The viewport gates navigation and the same picking query drives hover and selection. Input profiles and walking preferences use the workspace handler. [Controls and v7](authoring.md) describe their scope.
 - `authoring::Drawing` retains one canonical network and separately shared panel state. Faces store absolute ranges and default trims. A panel maps the directed left and right sides to material numbers. The editor uses Vortex Core incidence and the existing subdivision and contact operations. It retains per-face associations when a loop reverses and when fragments are split. Conflicting merges require donors. Derived supports and collinear runs remain transient.
 - `WallEditor` publishes immutable before/after snapshots with stable selections. A height draft advances the space revision for live preview. Only commit creates history. Undo, redo, document reset and cancelled previews invalidate the corresponding snapshots. Plane material edits leave the XY network and collision data intact. Panel and trim edits rebind vertical geometry without subdivision. Catalog changes retire GPU material sources, mask changes reclassify runs, and sprite changes rebuild instances. Selection and 2D camera changes leave GPU resources resident.
-- `Elevations::rebuild` binds ordered ranges and directed sides. With all spaces at 0–64 and no solid, use the standard prepared scene, including two-sided material selection. Otherwise `Elevations::prepare` calls Vortex `first_person::appendBoundary` per compatible run on origin or binding changes. The unbounded side supplies no plane. Exterior edges copy the inside extent for physical surfaces. Exterior walking uses the default interval.
+- `Elevations::rebuild` binds ordered ranges and directed sides. With all spaces at 0–64 and no solid or secondary band, use the standard prepared scene, including two-sided material selection. Otherwise `Elevations::prepare` calls Vortex `first_person::appendBoundary` per compatible run on origin or binding changes. The unbounded side supplies no plane. Exterior edges copy the inside extent for physical surfaces. Exterior walking uses the default interval.
 - `Preview3D::drawScene` supplies ordered material pairs, `RegionLayer::elevations` and `MaskedWallLayer::bands`. CPU workers and GPU SceneMaterials execute their respective `renderWithRegions` entry points. Vortex owns intersection, clipping, horizontal projection, lighting, depth testing and composition. The GPU attachment is borrowed by SDL until resize or reset. The SDL texture view is destroyed before its backing scene. Only validation clients download image data.
 - `preview_navigation.cpp` uses Core vertical intersection and circle sliding. Editor policy supplies body, step and eye parameters. The preview locates each sprite base using the prepared region set and converts local Z to absolute Z before submitting instances, including flipped images. No gameplay policy crosses the engine boundary.
 
 The ARCH-013/014 ownership self-review is **COMPLIANT** for this path. Public inputs flow from the independent editor through installed Core, CPU and optional GPU targets. The editor owns UI, authoring, history, file format, camera policy and presentation orchestration. The engine owns reusable geometry, execution, resources and worker coordination. Neither dependency direction nor the architectural contract changed. See [validation evidence](ve016-validation.md) for coverage and unresolved platform checks.
+
+## Universal game levels
+
+[VE-017](ve017.md) connects the external `LevelSource` registry to the existing automatic drawing. A provider owns all native parsing. Core validates snapshots and supplies the cell, planar and vertical queries. The editor converts coordinates once, maps source identities to editable objects and binds decoded images to the existing catalogs. Each host links one installed Vortex SDK. Provider descriptors declare external static archives and their ordered requirements. No game headers enter the editor.
+
+`GameBrowser` works on a private source per request. Only the UI thread publishes a completed document. `WallEditor` updates ordered field overrides through the same command history as geometry. Dynamic links are rebuilt on network replacement. `Preview3D` reuses the standard worker and GPU paths, native view metadata and an immutable ray grid where available. Hardware tests check the effective backend on every frame.
+
+[VE-017-FIX-001](grid.md) consumes the ARCH-022 grid and presentation metadata through the same coordinate mapping. The editor owns user preferences, picking, quantization, selection and the v9 metadata. Snap queries reuse Core segment contacts and projection. Committed group transforms pass through the existing planar subdivision and face checks. Selection and grid changes leave the network, scene revisions and source snapshot untouched. No new SDK or provider dependency is needed.
+
+The ARCH-013/014 verdict for VE-017 is **COMPLIANT**. The host can load another binding through the same build option. World snapshots contain no authoring state. Neither the engine nor the bindings read editor files or drive the UI.
 
 ## Purpose
 
@@ -275,10 +285,34 @@ Editor development must not require changes to their existing behavior.
 
 ## Open Design Questions
 
-- Representation of persistent editable scenes.
-- Relationship between authored geometry and prepared render scenes.
-- Supporting grid-based and segment-based level layouts.
-- Identity beyond individual walls and multi-level project serialization.
-- Game-specific import and export capabilities.
+- Stable identity across independent reimports of a changed native level.
+- Project-wide asset references across several authored levels.
+- Optional simulation previews supplied by an external owner.
 
 These decisions will be resolved incrementally from real implementation requirements.
+
+## VE-018 moving geometry
+
+The [door workflow](doors.md) uses the installed World mechanism, door
+system and first-person moving surface contracts. Optional typed dynamics
+retain native coordinates alongside the editable copy. Preview owns a
+runtime per workspace, resolves door material and audio slots, supplies
+camera and sprite cylinders and submits the overlay. Static geometry
+revisions remain independent of playback. The GPU path continues to use
+the configured Vortex presenter and existing scene materials. Audio uses
+`Vortex::AudioSDL` with a lazily opened device, including CPU-only editor
+builds. Install the engine with `VORTEX_ENABLE_SDL3=ON`.
+
+The ARCH-013/014 and ARCH-022 ownership review is **COMPLIANT**.
+The Core clock and analytic pose have no dependency on the editor,
+file format or native game logic. The provider owns original resources,
+trigger metadata and clock conversion. The editor owns handles, picking,
+Inspector, undo, v10, cue choices and temporary preview access. Rebuild all
+bindings with the same SDK fingerprint. A new game can supply the existing
+typed record through its own binding.
+
+## VE-019 shared authoring and sessions
+
+[Controls, build and test workflow](ve019.md) covers the current 3D editor and Play split. Historical preview commands above describe the player. The perspective editor consumes Core spatial intersections and slab decomposition, CPU Frame and optional GPU Perspective. A directed surface tag resolves to the same editor ID on both backends. Static spans depend on XY topology. Image serials track the catalog. Moving quads represent door poses and billboards. Camera rotation repositions billboards from their immutable pivots. A cached camera and tint key avoids static redraws. Picking uses the prepared batches in host memory and skips holes in binary masks.
+
+LevelSource::prepare is optional. Rebuild all bindings after the virtual interface change. The editor knows the source vocabulary and owns its document-to-trial comparison. Each provider owns native feasibility and slot translation. SDL starts the returned executable with a private directory. No converted game file, trial, player state or free camera is serialized into a level. The original fixed-view CPU and GPU scene paths continue to serve Vortex Preview.

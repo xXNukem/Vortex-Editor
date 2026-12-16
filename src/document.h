@@ -17,4 +17,8 @@ void restoreDrawing(LevelDocument& level, authoring::Network network, authoring:
 LevelDocument migrateDocument(const LevelDocument& legacy);
 void writeMigrationCopy(const std::filesystem::path& path, const LevelDocument& migrated);
 
+unsigned contentVersion(const LevelDocument& level);
 unsigned saveVersion(const LevelDocument& level);
+
+void finishDrawing(LevelDocument&, authoring::Network&&, authoring::Vertical&&,
+                   std::map<RegionId, authoring::Face>&&, const vortex::PlanarSubdivision&);

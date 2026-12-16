@@ -227,6 +227,10 @@ void checkWorkspace(SDL_Window* window, SDL_Renderer* renderer) {
     };
     workspace.view.center = {100, 50};
     click(72);
+    CHECK(workspace.author.active && !preview.active && !editor.dirty());
+    click(23);
+    CHECK(!workspace.author.active);
+    preview.active=true; frame();
     CHECK(preview.active && preview.texture && !editor.dirty());
     CHECK(editor.canUndo() && editor.canRedo() && editor.selected()->id == selected);
     CHECK(preview.texture->w == std::round(panel->InnerRect.GetWidth() * io.DisplayFramebufferScale.x));
@@ -259,7 +263,7 @@ void checkWorkspace(SDL_Window* window, SDL_Renderer* renderer) {
     CHECK(!preview.active && workspace.view.center.x == 100 && workspace.view.center.y == 50);
     CHECK(editor.canRedo() && !editor.dirty() && panel->DockId == dock);
     editor.eraseSelected();
-    click(72);
+    preview.active=true; frame();
     CHECK(preview.active && preview.scene.walls.size() == 3);
     CHECK(SDL_SetWindowSize(window, 1100, 660) && SDL_SyncWindow(window));
     frame();
@@ -352,7 +356,7 @@ void checkWorkspace(SDL_Window* window, SDL_Renderer* renderer) {
     move({placed.x + 40, placed.y});
     button(false);
     CHECK(camera.x == placed.x && camera.y == placed.y && camera.angle == 0);
-    click(72);
+    preview.active=true; frame();
     CHECK(preview.active && camera.x == placed.x && camera.y == placed.y && camera.angle == 0);
     CHECK(preview.scene.walls.front().delta.x == -256 - placed.x);
     click(249);

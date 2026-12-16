@@ -3,6 +3,8 @@
 #include "document_ui.h"
 #include "preview.h"
 #include "viewport.h"
+#include "author_view.h"
+#include "play.h"
 
 struct Workspace {
     int zoomPercent = 0; // Auto
@@ -10,8 +12,12 @@ struct Workspace {
     bool viewport = true;
     bool inspector = true;
     bool resetLayout = true;
+    std::uint64_t displayed = 0;
+    std::string resourceFilter;
     Viewport2D view;
     Preview3D preview;
+    AuthorView author;
+    PlaySession play;
     WallTools tools;
     DocumentUI files;
     Thumbnails thumbnails, spriteThumbnails;

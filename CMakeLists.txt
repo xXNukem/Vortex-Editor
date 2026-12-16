@@ -39,6 +39,7 @@ endif()
 add_library(imgui STATIC
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/misc/cpp/imgui_stdlib.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
     ${IMGUI_DIR}/imgui_widgets.cpp
     ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
@@ -51,14 +52,26 @@ target_include_directories(imgui PUBLIC
 )
 target_link_libraries(imgui PUBLIC SDL3::SDL3)
 
-add_library(editor_ui STATIC src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp src/navigation.cpp src/picking.cpp
+find_package(Vortex CONFIG REQUIRED COMPONENTS Audio AudioSDL)
+add_library(editor_ui STATIC src/spatial_scene.cpp src/author_view.cpp src/author_overlay.cpp src/spatial_edit.cpp src/spatial_region.cpp src/play.cpp src/trial.cpp src/door_ui.cpp src/door_preview.cpp src/doors.cpp src/grid.cpp src/grid_document.cpp src/snapping.cpp src/grid_ui.cpp
+    src/game.cpp src/game_drawing.cpp src/game_document.cpp src/game_ui.cpp src/ui.cpp src/appearance.cpp src/workspace.cpp src/viewport.cpp src/navigation.cpp src/picking.cpp
     src/preview.cpp src/elevations.cpp src/preview_navigation.cpp src/materials.cpp src/walls.cpp src/authoring.cpp src/finishes.cpp src/region_inspector.cpp src/regions.cpp src/document.cpp src/document_ui.cpp)
 target_include_directories(editor_ui PUBLIC src)
-target_link_libraries(editor_ui PUBLIC SDL3::SDL3 imgui Vortex::CPU Vortex::Core PRIVATE PNG::PNG nlohmann_json::nlohmann_json)
+target_link_libraries(editor_ui PUBLIC SDL3::SDL3 imgui Vortex::CPU Vortex::Core Vortex::AudioSDL PRIVATE PNG::PNG nlohmann_json::nlohmann_json)
 
 if(VORTEX_EDITOR_GPU)
     target_compile_definitions(editor_ui PUBLIC VORTEX_EDITOR_GPU)
     target_link_libraries(editor_ui PUBLIC Vortex::GPU)
+endif()
+
+set(VORTEX_EDITOR_PROVIDER_CONFIG "" CACHE STRING "Trusted external CMake level provider bindings")
+if(VORTEX_EDITOR_PROVIDER_CONFIG)
+    find_package(Vortex CONFIG REQUIRED COMPONENTS Core CPU Audio)
+    foreach(binding IN LISTS VORTEX_EDITOR_PROVIDER_CONFIG)
+        include("${binding}")
+    endforeach()
+    vortex_bind_level_providers(editor_ui ${VORTEX_LEVEL_PROVIDERS})
+    target_compile_definitions(editor_ui PRIVATE VORTEX_EDITOR_PROVIDERS)
 endif()
 
 add_executable(VortexEditor src/main.cpp)
@@ -66,12 +79,24 @@ target_link_libraries(VortexEditor PRIVATE editor_ui)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(GamePreviewTests tests/game_preview.cpp)
+    target_link_libraries(GamePreviewTests PRIVATE editor_ui)
+    add_executable(TrialTests tests/trial.cpp)
+    target_link_libraries(TrialTests PRIVATE editor_ui)
+    add_executable(GameTests tests/game.cpp)
+    target_link_libraries(GameTests PRIVATE editor_ui)
+    add_test(NAME GameImport COMMAND GameTests)
+
+    add_executable(GridTests tests/grid.cpp)
+    target_link_libraries(GridTests PRIVATE editor_ui nlohmann_json::nlohmann_json)
+    add_test(NAME GridPrecision COMMAND GridTests)
+
     add_executable(EditorTests tests/editor.cpp)
     target_link_libraries(EditorTests PRIVATE editor_ui)
     add_test(NAME EditorUI COMMAND EditorTests)
 
     add_executable(DocumentTests tests/documents.cpp)
-    target_link_libraries(DocumentTests PRIVATE editor_ui)
+    target_link_libraries(DocumentTests PRIVATE editor_ui nlohmann_json::nlohmann_json)
     add_test(NAME Documents COMMAND DocumentTests)
 
     add_executable(PreviewTests tests/preview.cpp)
@@ -80,6 +105,26 @@ if(BUILD_TESTING)
     if(VORTEX_EDITOR_GPU)
         add_test(NAME PreviewGPU COMMAND PreviewTests --gpu)
         set_tests_properties(PreviewGPU PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    set(doors_example "${CMAKE_CURRENT_SOURCE_DIR}/examples/VE-018/DoorShowcase.velevel")
+    add_executable(DoorTests tests/doors.cpp)
+    target_link_libraries(DoorTests PRIVATE editor_ui)
+    add_test(NAME DoorEditing COMMAND DoorTests "${doors_example}")
+    set_tests_properties(DoorEditing PROPERTIES ENVIRONMENT "SDL_AUDIO_DRIVER=dummy")
+
+    set(author_example "${CMAKE_CURRENT_SOURCE_DIR}/examples/VE-019/AuthoringShowcase.velevel")
+    add_executable(AuthorTests tests/author_view.cpp)
+    target_link_libraries(AuthorTests PRIVATE editor_ui)
+    add_test(NAME AuthorCPU COMMAND AuthorTests "${author_example}")
+    if(VORTEX_EDITOR_GPU)
+        add_test(NAME AuthorGPU COMMAND AuthorTests "${author_example}" --gpu)
+    endif()
+    add_executable(DoorPreviewTests tests/door_preview.cpp)
+    target_link_libraries(DoorPreviewTests PRIVATE editor_ui)
+    add_test(NAME DoorCPU COMMAND DoorPreviewTests "${doors_example}")
+    if(VORTEX_EDITOR_GPU)
+        add_test(NAME DoorGPU COMMAND DoorPreviewTests "${doors_example}" --gpu)
     endif()
 
     set(showcase "${CMAKE_CURRENT_SOURCE_DIR}/examples/VE-016/VerticalShowcase.velevel")

@@ -103,12 +103,14 @@ void Navigation::cancel(const char* reason) {
 }
 
 void Navigation::wheel(Viewport2D& view, double x, double y, double dx, double dy,
-                       bool shift, bool shortcut, double pinchSteps) const {
+                       bool shift, bool shortcut, double pinchSteps,FlightInput* flight) const {
     if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(pinchSteps)) return;
+    if (flight && shift && !pinchSteps) { flight->elevation=dy; return; }
     auto mode = profile == InputProfile::Automatic ? device_ : profile;
     if (mode == InputProfile::Automatic) mode = fallback;
     if (pinchSteps || shortcut || (mode == InputProfile::Mouse && !shift && !dx)) {
         const double steps = pinchSteps ? pinchSteps : dy;
+        if (flight) { flight->zoom=steps*(invertZoom?-zoom:zoom); return; }
         view.zoomAt({x,y}, steps * (invertZoom ? -zoom : zoom));
         return;
     }
@@ -119,10 +121,15 @@ void Navigation::wheel(Viewport2D& view, double x, double y, double dx, double d
     // ImGui X is already negated by its SDL backend. Preserve OS natural scrolling.
     const double scale = scroll * (mode == InputProfile::Mouse ? 36 : 10) *
                          view.screenUnitsPerWorldUnit() / view.zoom();
+    if (flight) {
+        flight->dx=dx*scale*(invertX?-1:1);
+        flight->dy=dy*scale*(invertY?-1:1);
+        return;
+    }
     view.pan({dx * scale * (invertX ? -1 : 1), dy * scale * (invertY ? -1 : 1)});
 }
 
-bool Navigation::interact(Viewport2D& view, bool enabled, bool hovered, int tool) {
+bool Navigation::interact(Viewport2D& view, bool enabled, bool hovered, int tool,FlightInput* flight) {
     const auto& io = ImGui::GetIO();
     const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape);
     const bool switching = tool_ >= 0 && tool_ != tool && (button_ >= 0 || pinch_.active || pinch_.pending);
@@ -144,7 +151,10 @@ bool Navigation::interact(Viewport2D& view, bool enabled, bool hovered, int tool
         if (!ImGui::IsMouseDown(button_)) button_ = -1;
         else if (!ImGui::IsMouseClicked(button_) && ImGui::IsMousePosValid(&io.MousePosPrev) &&
                  ImGui::IsMousePosValid())
-            view.pan({io.MouseDelta.x,io.MouseDelta.y});
+        {
+            if (flight) { flight->dx=io.MouseDelta.x; flight->dy=io.MouseDelta.y; }
+            else view.pan({io.MouseDelta.x,io.MouseDelta.y});
+        }
         if (pinch_.active || pinch_.pending) {
             if (tracePinch()) SDL_Log("[pinch] discarded: pan drag");
             pinch_ = {};
@@ -159,7 +169,7 @@ bool Navigation::interact(Viewport2D& view, bool enabled, bool hovered, int tool
         const bool report = std::exchange(pinch_.pending,false) && tracePinch();
         const double before = report ? view.zoom() : 0;
         if (!pinch_.blocked && steps != 0)
-            wheel(view,io.MousePos.x,io.MousePos.y,0,0,false,false,steps);
+            wheel(view,io.MousePos.x,io.MousePos.y,0,0,false,false,steps,flight);
         if (report)
             SDL_Log("[pinch] frame %s updates=%u cursor=(%.1f,%.1f) zoom=%.12g -> %.12g",
                     pinch_.blocked ? "discarded: outside canvas" : "accepted",count,
@@ -171,7 +181,7 @@ bool Navigation::interact(Viewport2D& view, bool enabled, bool hovered, int tool
         lastWheel_ = now;
         blocked_ |= !hovered;
         if (!blocked_) wheel(view,io.MousePos.x,io.MousePos.y,io.MouseWheelH,io.MouseWheel,
-                             io.KeyShift,io.KeyCtrl);
+                             io.KeyShift,io.KeyCtrl,0,flight);
     }
     return hovered;
 }
